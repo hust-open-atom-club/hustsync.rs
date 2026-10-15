@@ -237,13 +237,14 @@ impl Worker {
                     };
 
                     let hooks = Self::build_hooks(m_cfg, &cfg);
-                    let (job, actor) = job::JobActor::new(
+                    let (mut job, actor) = job::JobActor::new(
                         name.clone(),
                         manager_tx.clone(),
                         Arc::clone(&semaphore),
                         provider,
                         hooks,
                     );
+                    job.cron = m_cfg.cron.clone();
                     jobs_map.insert(name.clone(), job);
                     mirror_configs.insert(name.clone(), m_cfg.clone());
                     handles.spawn(actor.run());
@@ -424,15 +425,28 @@ impl Worker {
                     }
                     _ => {
                         job.set_state(crate::job::STATE_NONE);
-                        let next = s.last_update + job.interval;
-                        queue.add_job(next, job.clone());
+                        let base = if job.cron.is_some() {
+                            s.last_update.max(Utc::now())
+                        } else {
+                            s.last_update
+                        };
+                        if let Some(next) = job.next_run(base) {
+                            queue.add_job(next, job.clone());
+                        }
                     }
                 }
             }
         }
         for (name, _) in unset {
             if let Some(job) = jobs.get(&name) {
-                queue.add_job(Utc::now(), job.clone());
+                let next = if job.cron.is_some() {
+                    job.next_run(Utc::now())
+                } else {
+                    Some(Utc::now())
+                };
+                if let Some(next) = next {
+                    queue.add_job(next, job.clone());
+                }
             }
         }
 
@@ -660,8 +674,9 @@ impl Worker {
 
                 if msg.schedule {
                     let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name) {
-                        let next = Utc::now() + job.interval;
+                    if let Some(job) = jobs.get(&msg.name)
+                        && let Some(next) = job.next_run(Utc::now())
+                    {
                         schedule_queue.lock().await.add_job(next, job.clone());
                     }
                 }
@@ -781,13 +796,14 @@ impl Worker {
         };
 
         let hooks = Self::build_hooks(m_cfg, &self.cfg);
-        let (job, actor) = job::JobActor::new(
+        let (mut job, actor) = job::JobActor::new(
             name.to_owned(),
             self.manager_tx.clone(),
             Arc::clone(&self.semaphore),
             provider,
             hooks,
         );
+        job.cron = m_cfg.cron.clone();
 
         if initial_state == crate::job::STATE_DISABLED {
             job.set_state(crate::job::STATE_DISABLED);
@@ -799,10 +815,14 @@ impl Worker {
                 crate::job::STATE_NONE
             };
             job.set_state(resolved);
-            self.schedule_queue
-                .lock()
-                .await
-                .add_job(chrono::Utc::now(), job.clone());
+            let next = if job.cron.is_some() {
+                job.next_run(chrono::Utc::now())
+            } else {
+                Some(chrono::Utc::now())
+            };
+            if let Some(next) = next {
+                self.schedule_queue.lock().await.add_job(next, job.clone());
+            }
         }
 
         self.job_handles.lock().await.spawn(actor.run());
@@ -1009,6 +1029,7 @@ mod tests {
             state: Arc::new(AtomicU32::new(STATE_NONE)),
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: tokio::time::Duration::from_secs(60),
+            cron: None,
         };
         (job, rx)
     }

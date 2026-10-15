@@ -20,5 +20,6 @@ name = "elvish"
 provider = "rsync"
 upstream = "rsync://rsync.elv.sh/elvish/"
 interval = 1440
+# cron = "0 2 * * *"
 retry = 2
 timeout = 600
