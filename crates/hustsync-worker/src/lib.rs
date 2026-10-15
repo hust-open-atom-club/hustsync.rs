@@ -323,7 +323,11 @@ impl Worker {
         // 2. Built-in: rotate and stamp the log file before the provider
         //    runs, so the new path is what the exec hook env and the
         //    provider itself see.
-        chain.push(Arc::new(hooks::LogLimitHook::new()));
+        let keep = m_cfg
+            .log_retention
+            .or_else(|| g_cfg.global.as_ref()?.log_retention)
+            .unwrap_or(hooks::loglimit::RETENTION);
+        chain.push(Arc::new(hooks::LogLimitHook::retaining(keep)));
         // 3. User-configured exec_on_{success,failure}. `exec_on_status_extra`
         //    (mirror-level additions to global defaults) is appended after
         //    the base list, matching Go's "append extra to the end".
@@ -1294,5 +1298,49 @@ mod tests {
 
         assert_eq!(success, strings(&["mirror-success", "extra-success"]));
         assert_eq!(failure, strings(&["global-failure", "extra-failure"]));
+    }
+
+    #[tokio::test]
+    async fn build_hooks_wires_mirror_over_global_log_retention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let g_cfg = WorkerConfig {
+            global: Some(hustsync_config_parser::WorkerGlobalConfig {
+                log_retention: Some(4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let m_cfg = MirrorConfig {
+            name: Some("m".into()),
+            log_retention: Some(2),
+            ..Default::default()
+        };
+        let chain = Worker::build_hooks(&m_cfg, &g_cfg);
+        let log_dir = tmp.path().join("log");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&log_dir)?;
+        for s in [10u64, 20, 30, 40] {
+            let f = std::fs::File::create(log_dir.join(format!("m_old_{s}.log")))?;
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(s))?;
+        }
+        let mut ctx = crate::hooks::HookCtx {
+            mirror_name: "m".into(),
+            working_dir: work_dir,
+            upstream_url: "rsync://up.test/m/".into(),
+            log_dir: log_dir.clone(),
+            log_file: log_dir.join("m_placeholder.log"),
+            attempt: 1,
+            env: HashMap::new(),
+        };
+        for h in &chain {
+            h.pre_exec(&mut ctx).await?;
+        }
+        let kept = std::fs::read_dir(&log_dir)?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("m_") && n.ends_with(".log"))
+            .count();
+        assert_eq!(kept, 2);
+        Ok(())
     }
 }
