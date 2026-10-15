@@ -3,6 +3,7 @@ name = "test_worker"
 log_dir = "/tmp/hustsync_test/log/{{.Name}}"
 mirror_dir = "/tmp/hustsync_test/mirrors"
 concurrent = 10
+log_retention = 10
 
 [manager]
 api_base = "http://127.0.0.1:14242"
