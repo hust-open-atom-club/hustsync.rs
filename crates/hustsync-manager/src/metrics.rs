@@ -58,6 +58,10 @@ pub struct Metrics {
     last_durations: Mutex<HashMap<(String, String), f64>>,
     attempt_starts: Mutex<HashMap<(String, String), chrono::DateTime<chrono::Utc>>>,
     took: HistogramVec,
+    #[cfg(feature = "push")]
+    instance: Option<String>,
+    #[cfg(feature = "push")]
+    pub(crate) push: Vec<metrics::push::Target<Group>>,
 }
 
 impl Metrics {
@@ -65,6 +69,10 @@ impl Metrics {
         let cfg = table.map(metrics::MetricsConfig::parse).transpose()?;
         let cfg = cfg.as_ref();
         let bad = |e: metrics::prometheus::Error| e.to_string();
+        #[cfg(not(feature = "push"))]
+        if cfg.is_some_and(|c| !c.push.is_empty()) {
+            return Err("[[metrics.push]]: built without a push feature".into());
+        }
         Ok(Self {
             board: Board::new(cfg)?,
             syncs: IntCounterVec::new(
@@ -83,6 +91,10 @@ impl Metrics {
                 &["worker", "result"],
             )
             .map_err(bad)?,
+            #[cfg(feature = "push")]
+            instance: cfg.and_then(|c| c.instance.clone()),
+            #[cfg(feature = "push")]
+            push: metrics::push::Target::all(cfg.map_or(&[][..], |c| &c.push))?,
         })
     }
 
@@ -139,6 +151,46 @@ pub async fn gather(mgr: &Manager, g: Group) -> Res<Families> {
             }
         })
         .await
+}
+
+#[cfg(feature = "push")]
+fn default_manager_instance(addr: &str, port: u16) -> String {
+    let wildcard = matches!(
+        addr,
+        "" | "0.0.0.0" | "::" | "127.0.0.1" | "::1" | "localhost"
+    );
+    if wildcard
+        && let Some(host) = std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+    {
+        return format!("{host}:{port}");
+    }
+    format!("{addr}:{port}")
+}
+
+/// Pushes to each `[[metrics.push]]` target until the manager stops.
+#[cfg(feature = "push")]
+pub fn push(mgr: &std::sync::Arc<Manager>) -> Vec<tokio::task::JoinHandle<()>> {
+    let client = mgr.http_client.clone().unwrap_or_default();
+    let weak = std::sync::Arc::downgrade(mgr);
+    let instance = mgr.metrics.instance.clone().unwrap_or_else(|| {
+        default_manager_instance(&mgr.config.server.addr, mgr.config.server.port)
+    });
+    let origin = metrics::push::Origin {
+        service: "hustsync-manager",
+        instance,
+    };
+    metrics::push::spawn(mgr.metrics.push.clone(), &client, origin, move |g| {
+        let weak = std::sync::Weak::clone(&weak);
+        async move {
+            let mgr = weak.upgrade().ok_or("manager stopped")?;
+            gather(&mgr, g).await
+        }
+    })
 }
 
 #[cfg(feature = "p8s")]
