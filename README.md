@@ -12,7 +12,7 @@ HustSync manages and runs mirror synchronization tasks through three main compon
 
 ## Project Status
 
-The Rust implementation currently covers the core manager, worker, and control CLI flows. Worker providers currently include `rsync`, `two-stage-rsync`, and `command`, scheduled by interval or cron expression.
+The Rust implementation currently covers the core manager, worker, and control CLI flows. Worker providers currently include `rsync`, `two-stage-rsync`, and `command`, scheduled by interval or cron expression. Prometheus metrics are exposed at `/metrics`.
 
 Some Go-only worker features are not implemented yet, including Docker wrapping, cgroup enforcement, ZFS hooks, and btrfs snapshot hooks. The upstream version baseline has not yet been established; see [Compatibility](docs/COMPATIBILITY.md) before making compatibility claims.
 
