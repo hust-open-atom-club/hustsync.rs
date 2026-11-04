@@ -455,7 +455,6 @@ impl Worker {
                 let url = format_manager_url(&root, &format!("workers/{}/schedules", worker_name));
                 tokio::spawn({
                     let client = client.clone();
-                    let url = url.clone();
                     let msg = sched_msg.clone();
                     async move {
                         let _ = client.post(&url).json(&msg).send().await;
