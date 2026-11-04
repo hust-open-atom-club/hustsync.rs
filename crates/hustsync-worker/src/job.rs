@@ -267,6 +267,9 @@ impl JobActor {
             hooks,
             running,
         } = run;
+        let report = |status: SyncStatus, msg: String, schedule: bool| {
+            Self::report_status(&manager_tx, &name, status, msg, schedule, &provider)
+        };
         // 1. Acquire semaphore (Concurrency control)
         let _permit = if force {
             tracing::info!("Job {} bypassing semaphore (ForceStart)", name);
@@ -275,7 +278,12 @@ impl JobActor {
             tracing::debug!("Job {} waiting for semaphore...", name);
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(ProviderError::Terminated),
+                () = cancel.cancelled() => {
+                    if state.load(Ordering::Acquire) == STATE_HALTING {
+                        report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                    }
+                    return Err(ProviderError::Terminated);
+                }
                 permit = semaphore.acquire_owned() => Some(permit.map_err(|_| ProviderError::Execution {
                     code: -1,
                     msg: "semaphore closed".into(),
@@ -283,13 +291,13 @@ impl JobActor {
             }
         };
         if cancel.is_cancelled() {
+            if state.load(Ordering::Acquire) == STATE_HALTING {
+                report(SyncStatus::Failed, "worker stopped".into(), false).await;
+            }
             return Err(ProviderError::Terminated);
         }
         let _running = RunningGuard::new(running);
 
-        let report = |status: SyncStatus, msg: String, schedule: bool| {
-            Self::report_status(&manager_tx, &name, status, msg, schedule, &provider)
-        };
         report(SyncStatus::PreSyncing, String::new(), false).await;
 
         // 2. pre_job — runs once before the retry loop.
@@ -374,6 +382,10 @@ impl JobActor {
                         .await;
 
                     let current_state = state.load(Ordering::Acquire);
+                    if current_state == STATE_HALTING {
+                        report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                        return Err(ProviderError::Terminated);
+                    }
                     if cancel.is_cancelled()
                         || current_state == STATE_PAUSED
                         || current_state == STATE_DISABLED
