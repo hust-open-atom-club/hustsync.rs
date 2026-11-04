@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use async_trait::async_trait;
 use tokio::fs::{File, create_dir_all};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use hustsync_internal::util::translate_rsync_exit_status;
 
 use super::{
     BASE_RSYNC_ARGS, CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext,
-    impl_provider_getters, log_provider_failure, resolve_log_file, rsync_env,
-    run_child_with_cancellation, store_rsync_data_size,
+    arm_cancel, fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable,
+    resolve_log_file, rsync_env, run_child_with_cancellation, store_rsync_data_size,
 };
 
 pub struct RsyncProviderConfig {
@@ -34,6 +35,7 @@ pub struct RsyncProvider {
     data_size: Mutex<Option<String>>,
     run_lock: Mutex<()>,
     running_pgid: AtomicU32,
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 impl RsyncProvider {
@@ -60,6 +62,7 @@ impl RsyncProvider {
             data_size: Mutex::new(None),
             run_lock: Mutex::new(()),
             running_pgid: AtomicU32::new(0),
+            active_cancel: std::sync::Mutex::new(None),
         })
     }
 
@@ -120,6 +123,7 @@ impl MirrorProvider for RsyncProvider {
             return Err(ProviderError::AlreadyRunning);
         }
         self.running_pgid.store(u32::MAX, Ordering::Release);
+        let _pgid_guard = super::PgidGuard(&self.running_pgid);
 
         {
             let mut size_guard = self.data_size.lock().await;
@@ -138,6 +142,8 @@ impl MirrorProvider for RsyncProvider {
         let std_err_log = log_file.try_clone().await?.into_std().await;
 
         let common = &self.config.common;
+        let (run_cancel, _cancel_guard) = arm_cancel(&self.active_cancel, &ctx.cancel);
+        prepare_cancellable(common, &run_cancel).await?;
         let env = rsync_env(
             common,
             self.config.username.as_ref(),
@@ -176,7 +182,7 @@ impl MirrorProvider for RsyncProvider {
         let result = match run_child_with_cancellation(
             &mut spawned_child,
             self.config.common.timeout,
-            &ctx.cancel,
+            &run_cancel,
             &self.running_pgid,
             &self.config.common,
         )
@@ -227,6 +233,7 @@ impl MirrorProvider for RsyncProvider {
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
+        fire_cancel(&self.active_cancel);
         if self.running_pgid.load(Ordering::Acquire) != 0 {
             tracing::warn!("Terminating rsync provider for {}", self.config.common.name);
         }
