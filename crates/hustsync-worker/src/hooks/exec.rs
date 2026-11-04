@@ -1,6 +1,6 @@
 //! `exec_on_success` / `exec_on_failure` hook.
 //!
-//! Runs each configured shell command via `sh -c` with a standardised
+//! Runs each configured command through the platform shell (`sh -c`, or `cmd /C` on Windows) with a standardised
 //! env block using canonical `HUSTSYNC_*` variables plus legacy
 //! `TUNASYNC_*` aliases with the same values. Non-zero exit from one
 //! command is logged but does not abort the list; the next command still runs.
@@ -51,8 +51,19 @@ impl ExecPostHook {
         }
         let env = build_env(ctx, phase);
         for cmd in cmds {
-            let res = timeout(EXEC_TIMEOUT, spawn_shell(cmd, &env)).await;
-            match res {
+            let mut child = match spawn_shell(cmd, &env) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        "{} hook command `{}` failed to spawn: {} — continuing",
+                        self.name(),
+                        cmd,
+                        e
+                    );
+                    continue;
+                }
+            };
+            match timeout(EXEC_TIMEOUT, child.wait()).await {
                 Ok(Ok(status)) if status.success() => {}
                 Ok(Ok(status)) => {
                     tracing::warn!(
@@ -64,7 +75,7 @@ impl ExecPostHook {
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
-                        "{} hook command `{}` failed to spawn: {} — continuing",
+                        "{} hook command `{}` wait failed: {} — continuing",
                         self.name(),
                         cmd,
                         e
@@ -72,27 +83,44 @@ impl ExecPostHook {
                 }
                 Err(_) => {
                     tracing::warn!(
-                        "{} hook command `{}` exceeded {:?} — continuing",
+                        "{} hook command `{}` exceeded {:?} — killing",
                         self.name(),
                         cmd,
                         EXEC_TIMEOUT
                     );
+                    kill_hook_child(&mut child).await;
                 }
             }
         }
     }
 }
 
-async fn spawn_shell(
-    cmd: &str,
-    env: &[(String, String)],
-) -> std::io::Result<std::process::ExitStatus> {
+fn spawn_shell(cmd: &str, env: &[(String, String)]) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    let mut child = Command::new("cmd");
+    // cmd.exe has its own quoting, so the line goes through untouched.
+    #[cfg(windows)]
+    child.arg("/C").raw_arg(cmd);
+    #[cfg(not(windows))]
     let mut child = Command::new("sh");
+    #[cfg(not(windows))]
     child.arg("-c").arg(cmd);
     for (k, v) in env {
         child.env(k, v);
     }
-    child.spawn()?.wait().await
+    child.spawn()
+}
+
+async fn kill_hook_child(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn build_env(ctx: &HookCtx, phase: &str) -> Vec<(String, String)> {
