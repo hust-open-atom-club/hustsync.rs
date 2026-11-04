@@ -64,11 +64,24 @@ fn resolve_api_bases(cfg: &hustsync_config_parser::WorkerManagerConfig) -> Vec<S
 }
 
 /// Attempt to POST `msg` to `url` up to 10 times (1 s between attempts).
-/// Returns `true` on the first successful response.
-async fn try_register(client: &Client, url: &str, msg: &WorkerStatus) -> bool {
+/// Returns `true` on the first successful response, or `false` on failure/cancellation.
+async fn try_register(
+    client: &Client,
+    url: &str,
+    msg: &WorkerStatus,
+    exit_token: &CancellationToken,
+) -> bool {
     let mut retries = 10u32;
     while retries > 0 {
-        if let Ok(resp) = client.post(url).json(msg).send().await
+        if exit_token.is_cancelled() {
+            return false;
+        }
+        let send_res = tokio::select! {
+            biased;
+            () = exit_token.cancelled() => return false,
+            res = client.post(url).json(msg).send() => res,
+        };
+        if let Ok(resp) = send_res
             && resp.status().is_success()
         {
             tracing::info!("Successfully registered to manager: {}", url);
@@ -76,7 +89,11 @@ async fn try_register(client: &Client, url: &str, msg: &WorkerStatus) -> bool {
         }
         retries -= 1;
         if retries > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                biased;
+                () = exit_token.cancelled() => return false,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     }
     false
@@ -421,8 +438,11 @@ impl Worker {
         };
 
         for root in resolve_api_bases(manager_cfg) {
+            if self.exit_token.is_cancelled() {
+                return;
+            }
             let url = format_manager_url(&root, "workers");
-            if !try_register(client, &url, &msg).await {
+            if !try_register(client, &url, &msg, &self.exit_token).await {
                 tracing::warn!("Failed to register to manager after retries: {}", url);
             }
         }
@@ -921,8 +941,15 @@ impl Worker {
     pub async fn run_with_reload_trigger(&self, reload_tx: Option<mpsc::Sender<()>>) {
         tracing::info!("Worker started.");
         self.register_worker().await;
+        if self.exit_token.is_cancelled() {
+            return;
+        }
 
-        let initial_statuses = self.fetch_job_status().await;
+        let initial_statuses = tokio::select! {
+            biased;
+            () = self.exit_token.cancelled() => return,
+            statuses = self.fetch_job_status() => statuses,
+        };
         self.bootstrap_queue(initial_statuses).await;
 
         if !self.start_http_server(reload_tx).await {
