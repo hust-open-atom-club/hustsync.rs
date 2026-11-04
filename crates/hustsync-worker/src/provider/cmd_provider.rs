@@ -4,13 +4,14 @@ use async_trait::async_trait;
 use regex::Regex;
 use tokio::fs::{File, create_dir_all};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
-    CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext,
-    impl_provider_getters, log_provider_failure, provider_env, resolve_log_file,
-    run_child_with_cancellation,
+    CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext, arm_cancel,
+    fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable, provider_env,
+    resolve_log_file, run_child_with_cancellation,
 };
 
 pub struct CmdProviderConfig {
@@ -29,6 +30,7 @@ pub struct CmdProvider {
     // We store the running process PGID here so terminate() can kill it
     // without needing to acquire a Mutex that run() might be holding.
     running_pgid: AtomicU32,
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 impl CmdProvider {
@@ -61,6 +63,7 @@ impl CmdProvider {
             size_pattern,
             data_size: Mutex::new(None),
             running_pgid: AtomicU32::new(0),
+            active_cancel: std::sync::Mutex::new(None),
         })
     }
 }
@@ -104,6 +107,8 @@ impl MirrorProvider for CmdProvider {
         let std_err_log = std_out_log.try_clone()?;
 
         let common = &self.config.common;
+        let (run_cancel, _cancel_guard) = arm_cancel(&self.active_cancel, &ctx.cancel);
+        prepare_cancellable(common, &run_cancel).await?;
         let env = provider_env(common, &effective_log_file, &ctx.env);
         let (prog, args) = self
             .cmd_args
@@ -129,7 +134,7 @@ impl MirrorProvider for CmdProvider {
         let result = match run_child_with_cancellation(
             &mut spawned_child,
             self.config.common.timeout,
-            &ctx.cancel,
+            &run_cancel,
             &self.running_pgid,
             &self.config.common,
         )
@@ -200,6 +205,7 @@ impl MirrorProvider for CmdProvider {
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
+        fire_cancel(&self.active_cancel);
         if self.running_pgid.load(Ordering::Acquire) != 0 {
             tracing::warn!(
                 "Terminating command provider for {}",

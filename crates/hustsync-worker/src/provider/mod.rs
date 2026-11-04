@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -11,8 +11,6 @@ use tokio_util::sync::CancellationToken;
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
 
 use hustsync_config_parser::{MirrorConfig, WorkerConfig};
 use hustsync_internal::util::{expand_tilde, format_path};
@@ -26,7 +24,7 @@ pub mod rsync_provider;
 pub mod runner;
 pub mod two_stage_rsync_provider;
 
-pub use runner::{Job, Runner};
+pub use runner::{Docker, Job, Runner};
 
 /// Base rsync arguments shared by both the standard rsync provider (full
 /// sync) and the two-stage provider's stage-2 pass.
@@ -104,6 +102,53 @@ impl CommonProviderConfig {
     /// Stops the running job.
     pub(crate) async fn stop(&self, pgid: &AtomicU32) {
         self.runner.stop(&self.name, pgid).await;
+    }
+}
+
+pub(crate) struct ActiveCancelGuard<'a>(&'a std::sync::Mutex<Option<CancellationToken>>);
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+pub(crate) fn arm_cancel<'a>(
+    slot: &'a std::sync::Mutex<Option<CancellationToken>>,
+    parent: &CancellationToken,
+) -> (CancellationToken, ActiveCancelGuard<'a>) {
+    let token = parent.child_token();
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(token.clone());
+    }
+    (token, ActiveCancelGuard(slot))
+}
+
+pub(crate) fn fire_cancel(slot: &std::sync::Mutex<Option<CancellationToken>>) {
+    if let Ok(guard) = slot.lock()
+        && let Some(token) = guard.as_ref()
+    {
+        token.cancel();
+    }
+}
+
+pub(crate) async fn prepare_cancellable(
+    common: &CommonProviderConfig,
+    cancel: &CancellationToken,
+) -> Result<(), ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::Terminated),
+        res = common.runner.prepare(&common.name) => {
+            res?;
+            if cancel.is_cancelled() {
+                let _ = common.runner.finish(&common.name).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -351,6 +396,14 @@ macro_rules! impl_provider_getters {
 
 pub(crate) use impl_provider_getters;
 
+pub(crate) struct PgidGuard<'a>(pub &'a AtomicU32);
+
+impl Drop for PgidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 /// Waits for `child`, stopping it on cancel or timeout; `Duration::ZERO` disables the timeout.
 pub(crate) async fn run_child_with_cancellation(
     child: &mut tokio::process::Child,
@@ -368,6 +421,8 @@ pub(crate) async fn run_child_with_cancellation(
     };
     let err = tokio::select! {
         res = child.wait() => {
+            pgid.store(0, Ordering::Release);
+            common.runner.finish(&common.name).await?;
             return res.map_err(ProviderError::Io);
         }
         () = cancel.cancelled() => ProviderError::Terminated,
@@ -377,6 +432,10 @@ pub(crate) async fn run_child_with_cancellation(
     common.stop(pgid).await;
     let _ = child.start_kill();
     let _ = child.wait().await;
+    pgid.store(0, Ordering::Release);
+    if let Err(finish_err) = common.runner.finish(&common.name).await {
+        tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
+    }
     Err(err)
 }
 
@@ -575,6 +634,12 @@ pub fn build_provider(
         codes
     };
 
+    let runner = Runner::new(
+        g_cfg.docker.as_ref(),
+        m_cfg,
+        g_cfg.global.as_ref().and_then(|g| g.name.as_deref()),
+    );
+
     let common = CommonProviderConfig {
         name: name.to_string(),
         upstream_url: m_cfg.upstream.clone().unwrap_or_default(),
@@ -587,7 +652,7 @@ pub fn build_provider(
         env: m_cfg.env.clone().unwrap_or_default(),
         is_master,
         success_exit_codes,
-        runner: Runner::default(),
+        runner,
     };
 
     match p_type {
