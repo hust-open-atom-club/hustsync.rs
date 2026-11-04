@@ -309,10 +309,10 @@ impl JobActor {
             Err((n, e)) => {
                 tracing::warn!("Job {} pre_job hook aborted: {}", name, e);
                 Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
-                return Err(ProviderError::Execution {
-                    code: -1,
-                    msg: format!("pre_job hook failed: {e}"),
-                });
+                let msg = format!("error exec hook pre_job: {e}");
+                let schedule = state.load(Ordering::Acquire) == STATE_READY;
+                report(SyncStatus::Failed, msg.clone(), schedule).await;
+                return Err(ProviderError::Execution { code: -1, msg });
             }
         };
 
@@ -332,10 +332,10 @@ impl JobActor {
                     tracing::warn!("Job {} pre_exec hook aborted: {}", name, e);
                     Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
                     Self::run_post(PostPhase::PostFail, &hooks, pre_job_count, &mut hook_ctx).await;
-                    return Err(ProviderError::Execution {
-                        code: -1,
-                        msg: format!("pre_exec hook failed: {e}"),
-                    });
+                    let msg = format!("error exec hook pre_exec: {e}");
+                    let schedule = state.load(Ordering::Acquire) == STATE_READY;
+                    report(SyncStatus::Failed, msg.clone(), schedule).await;
+                    return Err(ProviderError::Execution { code: -1, msg });
                 }
             };
 
