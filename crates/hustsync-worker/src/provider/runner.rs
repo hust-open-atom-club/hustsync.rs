@@ -1,14 +1,31 @@
-//! Starts and stops provider commands.
+//! Starts and stops provider commands, on the host or inside a container.
 
-use std::{collections::BTreeMap, sync::atomic::AtomicU32};
+use std::{
+    collections::BTreeMap, ffi::OsStr, path::PathBuf, sync::atomic::AtomicU32, time::Duration,
+};
 
+use hustsync_config_parser::{MemBytes, MirrorConfig, WorkerDockerConfig};
+use hustsync_internal::util::expand_tilde;
 use tokio::process::Command;
+
+use super::ProviderError;
 
 /// How a provider's command is launched.
 #[derive(Debug, Default)]
 pub enum Runner {
     #[default]
     Direct,
+    Docker(Docker),
+}
+
+/// Container settings merged from `[docker]` and the mirror's `docker_*` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Docker {
+    pub image: String,
+    pub worker_scope: String,
+    pub volumes: Vec<String>,
+    pub options: Vec<String>,
+    pub memory: Option<MemBytes>,
 }
 
 /// Paths and environment of one run.
@@ -22,19 +39,401 @@ pub struct Job<'a> {
 }
 
 impl Runner {
+    /// Docker when `[docker]` is enabled and the mirror sets `docker_image`, else direct.
+    pub fn new(
+        docker: Option<&WorkerDockerConfig>,
+        m: &MirrorConfig,
+        worker_name: Option<&str>,
+    ) -> Self {
+        let (Some(d), Some(image)) = (docker, m.docker_image.as_deref()) else {
+            return Self::Direct;
+        };
+        if d.enable != Some(true) || image.is_empty() {
+            return Self::Direct;
+        }
+        let ro = m
+            .exclude_file
+            .as_deref()
+            .map(expand_tilde)
+            .map(|f| format!("{f}:{f}:ro"));
+        Self::Docker(Docker {
+            image: image.to_owned(),
+            worker_scope: sanitize_scope(worker_name),
+            volumes: d
+                .volumes
+                .iter()
+                .chain(&m.docker_volumes)
+                .flatten()
+                .cloned()
+                .chain(ro)
+                .collect(),
+            options: d
+                .options
+                .iter()
+                .chain(&m.docker_options)
+                .flatten()
+                .cloned()
+                .collect(),
+            memory: m.memory_limit,
+        })
+    }
+
+    /// Prepares runtime resources before building the command, reclaiming any stale container.
+    pub async fn prepare(&self, name: &str) -> Result<(), ProviderError> {
+        let Self::Docker(d) = self else {
+            return Ok(());
+        };
+        let cname = d.container_name(name);
+        let filter = exact_name_filter(&cname);
+        let out = docker_checked(
+            &["ps", "-a", "-q", "--filter", &filter],
+            Duration::from_secs(5),
+        )
+        .await?;
+        if !out.stdout.is_empty() {
+            docker_checked(&["rm", "-f", &cname], Duration::from_secs(5)).await?;
+        }
+        Ok(())
+    }
+
     /// Builds the command running `prog args` for `job`.
     pub fn command(&self, prog: &str, args: &[String], job: Job<'_>) -> Command {
-        let mut cmd = Command::new(prog);
+        let mut cmd = match self {
+            Self::Direct => Command::new(prog),
+            Self::Docker(d) => {
+                let mut cmd = Command::new(resolve_docker_bin());
+                cmd.args(d.args(job)).arg(prog);
+                cmd
+            }
+        };
         cmd.args(args).current_dir(job.dir).envs(job.env);
         #[cfg(unix)]
         cmd.process_group(0);
         cmd
     }
 
-    /// Stops the running job's process group.
-    #[cfg_attr(not(unix), allow(unused_variables, clippy::unused_async))]
+    /// Stops the running job: `docker stop` for containers, then the process group.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub async fn stop(&self, name: &str, pgid: &AtomicU32) {
+        if let Self::Docker(d) = self {
+            let cname = d.container_name(name);
+            if let Err(e) =
+                docker_checked(&["stop", "-t", "2", &cname], Duration::from_secs(5)).await
+            {
+                tracing::warn!("{e}");
+                if let Err(rm_err) =
+                    docker_checked(&["rm", "-f", &cname], Duration::from_secs(5)).await
+                {
+                    tracing::warn!("{rm_err}");
+                }
+            }
+        }
         #[cfg(unix)]
         super::terminate_pgid(pgid, name).await;
+    }
+
+    /// Waits for `--rm` to remove the container so the next run can reuse its name.
+    pub async fn finish(&self, name: &str) -> Result<(), ProviderError> {
+        let Self::Docker(d) = self else {
+            return Ok(());
+        };
+        let cname = d.container_name(name);
+        let filter = exact_name_filter(&cname);
+        let deadline = Duration::from_secs(10);
+        let wait = tokio::time::timeout(deadline, async {
+            loop {
+                match docker_checked(
+                    &["ps", "-a", "--filter", &filter, "--format", "{{.Status}}"],
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(out) if out.stdout.is_empty() => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("docker ps probe for {cname} failed: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await;
+        match wait {
+            Ok(res) => res,
+            Err(_) => Err(ProviderError::Execution {
+                code: -1,
+                msg: format!("container {cname} not removed within {deadline:?}"),
+            }),
+        }
+    }
+}
+
+impl Docker {
+    pub fn container_name(&self, mirror: &str) -> String {
+        container(&self.worker_scope, mirror)
+    }
+
+    /// `docker run` arguments up to the image, in tunasync's order.
+    pub fn args(&self, job: Job<'_>) -> Vec<String> {
+        let own = [job.log_dir, job.log_file, job.dir].map(|p| format!("{p}:{p}"));
+        let mut args: Vec<String> = ["run", "--rm", "-a", "STDOUT", "-a", "STDERR", "--name"]
+            .map(String::from)
+            .into();
+        args.extend([self.container_name(job.name), "-w".into(), job.dir.into()]);
+        #[cfg(unix)]
+        {
+            use nix::unistd::{getgid, getuid};
+            args.extend(["-u".into(), format!("{}:{}", getuid(), getgid())]);
+        }
+        args.extend(
+            self.volumes
+                .iter()
+                .cloned()
+                .chain(own)
+                .flat_map(|v| ["-v".into(), v]),
+        );
+        args.extend(job.env.keys().flat_map(|k| ["-e".into(), k.clone()]));
+        if let Some(m) = self.memory {
+            args.extend(["-m".into(), m.0.to_string()]);
+        }
+        args.extend(self.options.iter().cloned());
+        args.push(self.image.clone());
+        args
+    }
+}
+
+fn sanitize_scope(worker_name: Option<&str>) -> String {
+    let s: String = worker_name
+        .unwrap_or("default")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "default".to_owned()
+    } else {
+        s
+    }
+}
+
+/// Container name for `mirror` owned by `scope`.
+pub fn container(scope: &str, name: &str) -> String {
+    format!("hustsync-job-{scope}-{name}")
+}
+
+fn resolve_docker_bin() -> PathBuf {
+    let bin = if cfg!(windows) {
+        "docker.exe"
+    } else {
+        "docker"
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("docker")
+}
+
+fn exact_name_filter(cname: &str) -> String {
+    let mut escaped = String::with_capacity(cname.len() + 8);
+    escaped.push_str("name=^/");
+    for ch in cname.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('$');
+    escaped
+}
+
+async fn docker_checked(
+    args: &[&str],
+    deadline: Duration,
+) -> Result<std::process::Output, ProviderError> {
+    let mut cmd = docker(args);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let fut = async {
+        use tokio::io::AsyncReadExt;
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let out_fut = async {
+            if let Some(ref mut s) = stdout {
+                let _ = s.read_to_end(&mut out_buf).await;
+            }
+        };
+        let err_fut = async {
+            if let Some(ref mut s) = stderr {
+                let _ = s.read_to_end(&mut err_buf).await;
+            }
+        };
+        let (status, _, _) = tokio::join!(child.wait(), out_fut, err_fut);
+        status.map(|status| std::process::Output {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        })
+    };
+    let out = match tokio::time::timeout(deadline, fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ProviderError::Execution {
+                code: -1,
+                msg: format!("docker {} timed out", args.first().copied().unwrap_or("")),
+            });
+        }
+    };
+    if !out.status.success() {
+        return Err(ProviderError::Execution {
+            code: out.status.code().unwrap_or(-1),
+            msg: format!(
+                "docker {} failed ({}): {}",
+                args.first().copied().unwrap_or(""),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
+    }
+    Ok(out)
+}
+
+fn docker<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(args: I) -> Command {
+    let mut cmd = Command::new(resolve_docker_bin());
+    cmd.args(args).kill_on_drop(true);
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mirror(image: Option<&str>) -> MirrorConfig {
+        MirrorConfig {
+            docker_image: image.map(Into::into),
+            docker_volumes: Some(vec!["/m:/m".into()]),
+            docker_options: Some(vec!["--net=host".into()]),
+            exclude_file: Some("/etc/ex".into()),
+            memory_limit: Some(MemBytes(1 << 30)),
+            ..MirrorConfig::default()
+        }
+    }
+
+    #[test]
+    fn docker_needs_enable_and_image() {
+        let on = WorkerDockerConfig {
+            enable: Some(true),
+            volumes: Some(vec!["/g:/g".into()]),
+            options: Some(vec!["--init".into()]),
+        };
+        let off = WorkerDockerConfig {
+            enable: Some(false),
+            ..WorkerDockerConfig::default()
+        };
+        for (docker, image) in [
+            (None, Some("img")),
+            (Some(&off), Some("img")),
+            (Some(&on), None),
+            (Some(&on), Some("")),
+        ] {
+            assert!(matches!(
+                Runner::new(docker, &mirror(image), None),
+                Runner::Direct
+            ));
+        }
+        let want = Docker {
+            image: "img".into(),
+            worker_scope: "w1".into(),
+            volumes: vec!["/g:/g".into(), "/m:/m".into(), "/etc/ex:/etc/ex:ro".into()],
+            options: vec!["--init".into(), "--net=host".into()],
+            memory: Some(MemBytes(1 << 30)),
+        };
+        assert!(matches!(
+            Runner::new(Some(&on), &mirror(Some("img")), Some("w1")),
+            Runner::Docker(d) if d == want
+        ));
+    }
+
+    #[test]
+    fn docker_args_follow_tunasync_order() {
+        let env = BTreeMap::from([("B".into(), "2".into()), ("A".into(), "1".into())]);
+        let job = Job {
+            name: "m",
+            dir: "/data/m",
+            log_dir: "/log/m",
+            log_file: "/log/m/m.log",
+            env: &env,
+        };
+        let d = Docker {
+            image: "alpine:3.23".into(),
+            worker_scope: "w1".into(),
+            volumes: vec!["/etc/x:/etc/x:ro".into()],
+            options: vec!["--entrypoint=".into()],
+            memory: Some(MemBytes(256 << 20)),
+        };
+        let mut want: Vec<String> = [
+            "run",
+            "--rm",
+            "-a",
+            "STDOUT",
+            "-a",
+            "STDERR",
+            "--name",
+            "hustsync-job-w1-m",
+            "-w",
+            "/data/m",
+        ]
+        .map(String::from)
+        .into();
+        #[cfg(unix)]
+        want.extend([
+            "-u".into(),
+            format!("{}:{}", nix::unistd::getuid(), nix::unistd::getgid()),
+        ]);
+        want.extend(
+            [
+                "-v",
+                "/etc/x:/etc/x:ro",
+                "-v",
+                "/log/m:/log/m",
+                "-v",
+                "/log/m/m.log:/log/m/m.log",
+                "-v",
+                "/data/m:/data/m",
+                "-e",
+                "A",
+                "-e",
+                "B",
+                "-m",
+                "268435456",
+                "--entrypoint=",
+                "alpine:3.23",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(d.args(job), want);
+    }
+
+    #[test]
+    fn exact_filter_escapes_and_anchors_leading_slash() {
+        assert_eq!(
+            exact_name_filter("hustsync-job-arch.1+test"),
+            r"name=^/hustsync-job-arch\.1\+test$"
+        );
     }
 }
