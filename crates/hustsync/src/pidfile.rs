@@ -1,18 +1,21 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use tracing::warn;
 
 const MAX_TEMP_ATTEMPTS: usize = 64;
+const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PIDFILE_OP_LOCK: Mutex<()> = Mutex::new(());
@@ -50,6 +53,14 @@ impl PidFileGuard {
     }
 
     fn create_with_pid(path: PathBuf, pid: u32) -> Result<Self> {
+        Self::create_with_pid_and_timeout(path, pid, LOCK_TIMEOUT)
+    }
+
+    fn create_with_pid_and_timeout(
+        path: PathBuf,
+        pid: u32,
+        lock_timeout: Duration,
+    ) -> Result<Self> {
         if path.as_os_str().is_empty() {
             bail!("pidfile path must not be empty");
         }
@@ -86,9 +97,17 @@ impl PidFileGuard {
         drop(tmp_file);
 
         // On Unix, serialize replacement against an overlapping guard's Drop by
-        // locking the currently linked regular file before renaming over it.
+        // taking a bounded nonblocking lock on the currently linked regular file.
         #[cfg(unix)]
-        let _existing_lock = lock_existing_regular_file(&path);
+        let _existing_lock = match lock_existing_regular_file(&path, lock_timeout) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        #[cfg(not(unix))]
+        let _ = lock_timeout;
 
         if let Err(err) = fs::rename(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
@@ -114,7 +133,7 @@ impl PidFileGuard {
         &self.path
     }
 
-    fn cleanup(&self) {
+    fn cleanup_with_timeout(&self, lock_timeout: Duration) {
         let _proc_lock = PIDFILE_OP_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -135,7 +154,12 @@ impl PidFileGuard {
             return;
         };
 
-        if file.lock().is_err() {
+        if let Err(err) = try_lock_bounded(&file, lock_timeout) {
+            warn!(
+                "Skipping pidfile cleanup for {}: failed to acquire lock within {:?}: {err}",
+                self.path.display(),
+                lock_timeout
+            );
             return;
         }
 
@@ -173,7 +197,25 @@ impl PidFileGuard {
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
-        self.cleanup();
+        self.cleanup_with_timeout(LOCK_TIMEOUT);
+    }
+}
+
+fn try_lock_bounded(file: &File, timeout: Duration) -> std::result::Result<(), TryLockError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(TryLockError::WouldBlock);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(LOCK_POLL_INTERVAL));
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -246,21 +288,60 @@ fn create_temp_pidfile(
 }
 
 #[cfg(unix)]
-fn lock_existing_regular_file(path: &Path) -> Option<File> {
-    let meta = fs::symlink_metadata(path).ok()?;
+fn lock_existing_regular_file(path: &Path, timeout: Duration) -> Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect existing pidfile {}", path.display()));
+        }
+    };
     if !meta.file_type().is_file() {
-        return None;
+        return Ok(None);
     }
-    let file = OpenOptions::new().read(true).open(path).ok()?;
-    file.lock().ok()?;
-    Some(file)
+    // The pathname check above is not enough: another process can swap the
+    // entry between the check and this open (a FIFO in an attacker-writable
+    // directory would make the read-only open wait for a writer forever).
+    // Open nonblocking and without following a swapped-in symlink, then
+    // validate the opened descriptor itself.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("open existing pidfile {}", path.display()));
+        }
+    };
+    if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        // Something other than a regular file (e.g. a FIFO) took the path's
+        // place; there is nothing to lock and rename will replace it anyway.
+        return Ok(None);
+    }
+    match try_lock_bounded(&file, timeout) {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => {
+            bail!(
+                "timed out after {timeout:?} waiting for lock on existing pidfile {}",
+                path.display()
+            );
+        }
+        Err(TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("lock existing pidfile {}", path.display()))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-    use std::thread;
 
     fn unique_temp_dir(label: &str) -> Result<PathBuf> {
         let nanos = SystemTime::now()
@@ -388,6 +469,73 @@ mod tests {
             assert!(!pid_path.exists());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_returns_promptly_and_preserves_pidfile_when_externally_locked() -> Result<()> {
+        let dir = unique_temp_dir("locked")?;
+        let pid_path = dir.join("hustsync.manager.pid");
+        let guard = PidFileGuard::create_with_pid(pid_path.clone(), 5150)?;
+
+        let external = OpenOptions::new().read(true).write(true).open(&pid_path)?;
+        external
+            .try_lock()
+            .map_err(|err| anyhow::anyhow!("acquire external lock: {err}"))?;
+
+        let started = Instant::now();
+        guard.cleanup_with_timeout(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cleanup should be bounded when pidfile is externally locked (took {elapsed:?})"
+        );
+        assert!(
+            pid_path.exists(),
+            "pidfile should be preserved when cleanup cannot acquire lock"
+        );
+
+        // Release external lock before `guard` drops so cleanup removes the test file.
+        drop(external);
+        drop(guard);
+        assert!(!pid_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn create_does_not_hang_when_existing_pidfile_is_a_fifo() -> Result<()> {
+        let dir = unique_temp_dir("fifo")?;
+        fs::create_dir_all(&dir)?;
+        let pid_path = dir.join("hustsync.manager.pid");
+
+        // Put a FIFO where the pidfile belongs, with no writer connected:
+        // the pre-fix read-only open of that path blocked forever before the
+        // bounded lock timeout was even reached.
+        let fifo_cstr = std::ffi::CString::new(pid_path.as_os_str().to_string_lossy().as_bytes())?;
+        if unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o644) } != 0 {
+            anyhow::bail!("mkfifo failed: {}", std::io::Error::last_os_error());
+        }
+
+        let path_for_thread = pid_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(PidFileGuard::create(path_for_thread));
+        });
+        let guard = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("create() hung on a FIFO at the pidfile path"))?
+            .context("create should proceed past a FIFO at the pidfile path")?;
+
+        // The FIFO was replaced by the regular pidfile via the rename path.
+        let written = fs::read_to_string(&pid_path)?;
+        assert_eq!(written, format!("{}\n", std::process::id()));
+        drop(guard);
+        assert!(!pid_path.exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
