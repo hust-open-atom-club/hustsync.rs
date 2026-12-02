@@ -1,14 +1,46 @@
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail};
 use tracing::warn;
 
+const MAX_TEMP_ATTEMPTS: usize = 64;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PIDFILE_OP_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
 /// RAII guard that writes the current process ID to a pidfile and removes it
-/// on drop if the file still records the same PID.
+/// on drop only if the file still belongs to this guard.
 #[derive(Debug)]
 pub struct PidFileGuard {
     path: PathBuf,
     pid: u32,
+    #[cfg(unix)]
+    identity: FileIdentity,
 }
 
 impl PidFileGuard {
@@ -27,7 +59,8 @@ impl PidFileGuard {
             .and_then(|name| name.to_str())
             .ok_or_else(|| {
                 anyhow::anyhow!("pidfile path must end in a file name: {}", path.display())
-            })?;
+            })?
+            .to_owned();
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -36,18 +69,26 @@ impl PidFileGuard {
                 .with_context(|| format!("create pidfile parent directory {}", parent.display()))?;
         }
 
-        let tmp_name = format!(".{file_name}.{pid}.tmp");
-        let tmp_path = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-            _ => PathBuf::from(tmp_name),
-        };
+        let _proc_lock = PIDFILE_OP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let content = format!("{pid}\n");
-        if let Err(err) = fs::write(&tmp_path, content) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err)
-                .with_context(|| format!("write temporary pidfile {}", tmp_path.display()));
-        }
+        let nonce = next_nonce();
+        let (tmp_path, tmp_file) = create_temp_pidfile(&path, &file_name, pid, nonce)?;
+
+        #[cfg(unix)]
+        let identity = {
+            let meta = tmp_file.metadata().with_context(|| {
+                format!("read metadata for temporary pidfile {}", tmp_path.display())
+            })?;
+            file_identity(&meta)
+        };
+        drop(tmp_file);
+
+        // On Unix, serialize replacement against an overlapping guard's Drop by
+        // locking the currently linked regular file before renaming over it.
+        #[cfg(unix)]
+        let _existing_lock = lock_existing_regular_file(&path);
 
         if let Err(err) = fs::rename(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
@@ -60,23 +101,68 @@ impl PidFileGuard {
             });
         }
 
-        Ok(Self { path, pid })
+        Ok(Self {
+            path,
+            pid,
+            #[cfg(unix)]
+            identity,
+        })
     }
 
     #[cfg(test)]
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
-}
 
-impl Drop for PidFileGuard {
-    fn drop(&mut self) {
-        let Ok(contents) = fs::read_to_string(&self.path) else {
+    fn cleanup(&self) {
+        let _proc_lock = PIDFILE_OP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Ok(link_meta) = fs::symlink_metadata(&self.path) else {
             return;
         };
+        if !link_meta.file_type().is_file() {
+            return;
+        }
+
+        #[cfg(unix)]
+        if file_identity(&link_meta) != self.identity {
+            return;
+        }
+
+        let Ok(mut file) = OpenOptions::new().read(true).open(&self.path) else {
+            return;
+        };
+
+        if file.lock().is_err() {
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            let Ok(current_meta) = fs::symlink_metadata(&self.path) else {
+                return;
+            };
+            if !current_meta.file_type().is_file() || file_identity(&current_meta) != self.identity
+            {
+                return;
+            }
+        }
+
+        let mut contents = String::new();
+        if file.read_to_string(&mut contents).is_err() {
+            return;
+        }
         if contents.trim().parse::<u32>().ok() != Some(self.pid) {
             return;
         }
+
+        // On Windows, release the open handle before removing the file; the
+        // process-wide lock still serializes overlapping in-process guards.
+        #[cfg(not(unix))]
+        drop(file);
+
         if let Err(err) = fs::remove_file(&self.path)
             && err.kind() != ErrorKind::NotFound
         {
@@ -85,10 +171,96 @@ impl Drop for PidFileGuard {
     }
 }
 
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn next_nonce() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.rotate_left(17)
+}
+
+fn temp_candidate_path(
+    path: &Path,
+    file_name: &str,
+    pid: u32,
+    nonce: u64,
+    attempt: usize,
+) -> PathBuf {
+    let tmp_name = format!(".{file_name}.{pid}.{nonce:016x}.{attempt}.tmp");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn create_temp_pidfile(
+    path: &Path,
+    file_name: &str,
+    pid: u32,
+    nonce: u64,
+) -> Result<(PathBuf, File)> {
+    let content = format!("{pid}\n");
+
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let tmp_path = temp_candidate_path(path, file_name, pid, nonce, attempt);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+
+        match opts.open(&tmp_path) {
+            Ok(mut file) => {
+                if let Err(err) = file
+                    .write_all(content.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!("write temporary pidfile {}", tmp_path.display())
+                    });
+                }
+                return Ok((tmp_path, file));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create temporary pidfile {}", tmp_path.display()));
+            }
+        }
+    }
+
+    bail!(
+        "failed to create a unique temporary pidfile for {} after {MAX_TEMP_ATTEMPTS} attempts",
+        path.display()
+    )
+}
+
+#[cfg(unix)]
+fn lock_existing_regular_file(path: &Path) -> Option<File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     fn unique_temp_dir(label: &str) -> Result<PathBuf> {
         let nanos = SystemTime::now()
@@ -151,6 +323,71 @@ mod tests {
 
         let remaining = fs::read_to_string(&pid_path)?;
         assert_eq!(remaining, "2222\n");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn create_temp_pidfile_skips_preexisting_collision_without_overwriting() -> Result<()> {
+        let dir = unique_temp_dir("collision")?;
+        fs::create_dir_all(&dir)?;
+        let pid_path = dir.join("hustsync.manager.pid");
+        let nonce = 0x1234_5678_9abc_def0;
+
+        let colliding = temp_candidate_path(&pid_path, "hustsync.manager.pid", 4242, nonce, 0);
+        fs::write(&colliding, "do-not-overwrite")?;
+
+        let (created_path, file) =
+            create_temp_pidfile(&pid_path, "hustsync.manager.pid", 4242, nonce)?;
+        drop(file);
+
+        assert_ne!(created_path, colliding);
+        assert_eq!(fs::read_to_string(&colliding)?, "do-not-overwrite");
+        assert_eq!(fs::read_to_string(&created_path)?, "4242\n");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_restart_drop_never_deletes_replacement_pidfile() -> Result<()> {
+        let dir = unique_temp_dir("overlap")?;
+        let pid_path = dir.join("hustsync.worker.pid");
+
+        for iter in 0..20u32 {
+            let old_pid = 10_000 + iter * 2;
+            let new_pid = old_pid + 1;
+            let old_guard = PidFileGuard::create_with_pid(pid_path.clone(), old_pid)?;
+
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+            let path_for_new = pid_path.clone();
+
+            let dropper = thread::spawn(move || {
+                b1.wait();
+                drop(old_guard);
+            });
+            let creator = thread::spawn(move || {
+                b2.wait();
+                PidFileGuard::create_with_pid(path_for_new, new_pid)
+            });
+
+            dropper
+                .join()
+                .map_err(|_| anyhow::anyhow!("dropper thread panicked"))?;
+            let new_guard = creator
+                .join()
+                .map_err(|_| anyhow::anyhow!("creator thread panicked"))??;
+
+            // Regardless of scheduling order, the replacement guard must still
+            // own an intact pidfile containing `new_pid` until it is dropped.
+            let contents = fs::read_to_string(&pid_path)?;
+            assert_eq!(contents, format!("{new_pid}\n"));
+            drop(new_guard);
+            assert!(!pid_path.exists());
+        }
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
