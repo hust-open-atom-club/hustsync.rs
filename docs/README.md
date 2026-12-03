@@ -7,6 +7,19 @@
 - [Repository skills](SKILLS.md): discovery, invocation boundaries, and behavioral validation cases.
 - [Configuration examples](example/): check paths, mirror sources, and the runtime environment before use; these are not deployment certification.
 
+## Technical Scope
+
+Start with the row that describes the changed behavior. Expand when a caller, external contract or failure path crosses into another row.
+
+| Surface | Where to look and what to establish |
+| --- | --- |
+| Crates and dependencies | [Dependency boundaries](ARCHITECTURE.md#crate-dependency-boundaries). Identify the consumer and whether the edge is a runtime, dev, build, optional or target-specific dependency. |
+| Worker scheduling, storage, reload and recovery | [State owners](ARCHITECTURE.md#ownership-and-state) and [recovery](ARCHITECTURE.md#startup-reload-and-failure). Identify who owns each state, including during replacement or partial failure. |
+| Commands, Providers and Hooks | [Command path](ARCHITECTURE.md#commands-execution-and-reporting) and [cleanup](ARCHITECTURE.md#concurrency-retries-and-cleanup). Establish what was acknowledged, who awaits exit and when resources can be reused. |
+| HTTP/JSON, TOML, CLI, environment and upstream parity | [External contracts](COMPATIBILITY.md#external-contracts-and-current-scope) and [fixture provenance](COMPATIBILITY.md#fixture-provenance-and-evidence-limits). Trace input through validation and defaults to its consumer. For a parity claim, identify the upstream baseline. |
+| Metrics, alerts and dashboards | Trace the measured event to its [state owner](ARCHITECTURE.md#ownership-and-state), exporter and query. Check units, attempt versus whole-run semantics, and whether aggregation preserves mirror and Worker identity. |
+| Builds, services and platform claims | Check [platform limitations](COMPATIBILITY.md#intentional-differences-missing-features-and-unverified-claims) and [validation scope](../CONTRIBUTING.md#choose-the-smallest-sufficient-validation-set). Match build, startup and shutdown claims to the target, prerequisites and entry point actually exercised. |
+
 ## How to Read These Specifications
 
 The initial source, manifest, test, and CI review for these documents used `decee897b1306d65016bdafcad744eeb75e0041a`. Later changes must update affected sections. “Current implementation” means verified by reading the source, not that behavioral tests ran during this documentation work.

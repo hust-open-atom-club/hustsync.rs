@@ -1,17 +1,13 @@
 # Agent Entry Point
 
-Select the matching repository skill below first when one applies, then use its routing to choose relevant specification sections. For other tasks, use this table directly. Read the relevant sections of the [contribution guide](CONTRIBUTING.md) before making changes. Locate headings and read bounded sections rather than loading every linked document in full; expand only when the task crosses another boundary. Do not assume current behavior is correct merely because it is implemented.
-
-| Task | Required reading and review focus |
-| --- | --- |
-| Crates, dependencies, Manager/Worker call paths | [Architecture](docs/ARCHITECTURE.md): dependency direction and behavior owners |
-| Scheduling, reload, cancellation, Providers, Hooks, storage | [Architecture](docs/ARCHITECTURE.md): state and completion boundaries; read callers and failure paths first |
-| HTTP/JSON, configuration, CLI, environment variables, tunasync parity | [Compatibility](docs/COMPATIBILITY.md): external contracts and coordinated changes |
-| Documentation, tests, CI, or delivery | [Contribution guide](CONTRIBUTING.md): validation scope and evidence; fixtures are not proof of upstream compatibility |
-| Implementation, self-review, or independent review | [Review workflow](.agents/REVIEW.md): sole writer, findings, and correction cycle |
-
-For substantive investigation or implementation, use [hustsync-change](.agents/skills/hustsync-change/SKILL.md); for requested or applicable independent review, use [hustsync-review](.agents/skills/hustsync-review/SKILL.md). Keep routine wording/link fixes and Git status queries narrow. Skills do not grant action or delegation permissions. If the host does not discover them, read the applicable file directly and report that fallback; see [skill validation](docs/SKILLS.md).
+For substantive investigation or implementation, use [hustsync-change](.agents/skills/hustsync-change/SKILL.md) and the [development guide](CONTRIBUTING.md#from-problem-to-review). For a requested or applicable independent review, use [hustsync-review](.agents/skills/hustsync-review/SKILL.md) and the [review guide](.agents/REVIEW.md). Handle routine wording, link and Git status tasks directly. If the host cannot discover a skill, open its file and report the fallback under [skill validation](docs/SKILLS.md).
 
 Record HEAD, branch, and staged/dirty/untracked state before starting, and preserve existing work. Keep each change focused on one purpose; do not bundle lint cleanup, dependency refreshes, or bulk formatting. External contract changes must update the relevant specifications, examples, and tests together.
 
 Determine authorization from the current task: local edits, local commits, pushes, PRs, and deployment are separate actions. Tests must use isolated environments rather than deployed services, production databases, or real mirror synchronization. Commands, check entry points, and validation limits belong in the contribution guide; do not duplicate that workflow here.
+
+## Code Review Rules
+
+- Choose review questions from the actual diff. Follow the affected behavior through its callers and consumers using the relevant [technical scope](docs/README.md#technical-scope).
+- Verify the guarantee implied by a name at the point where the effect occurs. For example, trace a stop request through process exit when the caller needs to reuse the resource.
+- Examine changes for avoidable work and complexity. Apply the [finding and publication criteria](.agents/REVIEW.md#reporting-findings) when proposing a simplification.

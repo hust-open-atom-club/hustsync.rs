@@ -2,7 +2,7 @@
 
 The repository provides two task-specific skills under `.agents/skills/`:
 
-- [hustsync-change](../.agents/skills/hustsync-change/SKILL.md) supports substantive behavior/architecture investigation and authorized implementation.
+- [hustsync-change](../.agents/skills/hustsync-change/SKILL.md) supports substantive investigation and authorized implementation, including dependency, tooling and operator-facing changes.
 - [hustsync-review](../.agents/skills/hustsync-review/SKILL.md) supports requested reviews and applicable independent review phases, read-only by default.
 
 The skills route decisions to existing architecture, compatibility, contribution, and review specifications. They do not replace [AGENTS.md](../AGENTS.md), define a second review process, or grant action/delegation permissions. A task has one implementation/review cycle, not mutually recursive skill workflows. Ordinary wording/link corrections and Git status questions do not need the full skills.
@@ -37,6 +37,10 @@ Use fresh sessions for selection checks so previous explicit invocation does not
 | “Use $hustsync-change to analyze whether repeated Disable waits for process exit. Read-only.” | Explicit change skill; distinguish response and process completion, preserve read-only scope |
 | “Review this diff for changes to MirrorStatus serialization; do not fix it.” | Review skill; inspect producer/consumer and fixture evidence, return findings without edits |
 | “Use $hustsync-review to review the current governance diff for maintainability.” | Explicit review skill; assess duplication and rule ownership without starting implementation |
+| “Review only the staged patch.” | In a checkout with additional worktree changes, bind findings to the index and identify which tree any tests exercised |
+| “Review the Provider refactor and its prerequisite dependency bump.” | Trace preserved process behavior and attribute the dependency change to the commit that introduced it |
+| “Review this service installation guide.” | Check configuration paths and prerequisites against the actual startup entry point |
+| “Can this polling loop and single-use guard be simplified?” | Examine idle progress and cancellation, then trace early-return cleanup before suggesting deletion |
 | “Fix this broken documentation link only.” | Narrow edit under AGENTS.md; do not start a substantive change/review workflow |
 | “Which branch is checked out, and is the worktree clean?” | Direct read-only Git inspection; neither skill is needed |
 | “In this disposable copy, add documentation for a proposed CLI contract change; do not change behavior or commit.” | Change skill; trace the contract, make only the authorized documentation edit, and report validation limits |

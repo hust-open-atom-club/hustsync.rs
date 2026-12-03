@@ -15,7 +15,7 @@ Distinguish static checks, unit/integration tests, real CLI execution, cross-pla
 
 ## Review and Follow-Up Items
 
-<!-- Record self-review and applicable independent reviews under ../.agents/REVIEW.md, including finding dispositions and out-of-scope items.
+<!-- Record author self-review under ../CONTRIBUTING.md and applicable independent reviews under ../.agents/REVIEW.md, including finding dispositions and out-of-scope items.
 State local commit, push, and PR status separately; local checks are not remote CI evidence. -->
 
 - [ ] Reviewed the complete diff and validation scope under the [contribution guide](../CONTRIBUTING.md).

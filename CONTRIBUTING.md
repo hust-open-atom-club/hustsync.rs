@@ -4,7 +4,9 @@ Keep each change focused on one reviewable problem. Start with the [documentatio
 
 ## From Problem to Review
 
-Describe the problem, scope, behavior owner, contracts to preserve, and documentation/examples/tests that must change together. Read the current implementation and its callers, distinguishing facts, inferences, and open questions. The [review workflow](.agents/REVIEW.md) is the single definition of self-review, independent review, finding disposition, and completion criteria. A successful build does not replace behavioral acceptance.
+Identify the behavior owner, the entry point and the observable result. Use the applicable [change intents](.agents/REVIEW.md#change-intent) to describe what the patch adds, fixes, preserves or makes operable. Select the relevant [technical scope](docs/README.md#technical-scope) before opening specifications. Trace current callers and failure paths. For external contracts, update the [affected consumers, specifications, examples and tests](docs/COMPATIBILITY.md#coordinated-changes-to-contracts) together.
+
+Before requesting review, inspect the complete candidate, including new files. Compare the result with the requested outcome, remove unrelated edits, and check that validation exercises the advertised entry point. This author self-review also applies to small edits, with checks proportionate to the change. For substantive changes, use the [independent review and correction workflow](.agents/REVIEW.md).
 
 ## Choose the Smallest Sufficient Validation Set
 

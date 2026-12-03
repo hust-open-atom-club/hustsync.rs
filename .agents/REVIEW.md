@@ -1,32 +1,44 @@
-# Implementation and Review Workflow
+# Review Guide
 
-This workflow applies to agent implementation and project review. Small text corrections still require self-review; independent review may be scoped to the risk. For substantive changes involving multiple crates, external contracts, scheduling/storage/process lifecycle, or governance rules, use a coordinator, a sole implementer, an independent correctness reviewer, and an independent simplification reviewer when delegation is authorized by the current task or applicable instructions and resources are available. These roles may run sequentially when resources are limited. This workflow does not itself authorize spawning agents. Without authorized or available delegation, complete self-review and report missing independent review; do not describe the implementer's self-review as independent review.
+Review the requested candidate and follow the relevant [technical scope](../docs/README.md#technical-scope). Bind a PR review to its base and head. Review the full merge diff by default. If the request narrows the scope, identify the subset reviewed. Attribute findings to the feature, a prerequisite commit, or their interaction. Count the same code and trigger once when summarizing related PRs.
 
-## A. Before Editing
+## Change Intent
 
-The implementer states the problem, scope, affected contracts, behavior owner, and validation plan; records HEAD, branch, and worktree state; and reads the latest implementation, callers, and existing tests. List specifications, examples, and tests that must change together, separating facts, inferences, and open questions. The coordinator maintains file ownership and unresolved items rather than writing a second set of specifications.
+Use every row that applies to the actual diff. The title describes the author's intent. A label mismatch alone generally needs no action.
 
-## B. Initial Implementer Self-Review
+| Intent | Review question |
+| --- | --- |
+| Feature | Which entry point exposes the capability? Check enabling conditions, defaults, existing inputs and failure behavior. |
+| Fix | Which input or state triggers the defect? Would the verification expose the original failure and distinguish the corrected behavior? |
+| Refactor | Which responsibilities moved? Compare callers, return values, errors, ordering and resource ownership on the affected paths before and after. |
+| Chore, CI or build | What maintenance action, trigger or artifact changes? For a new gate, check a valid case, a rejection and the events that actually run it. |
+| Documentation | Check wording and links locally. For capability claims, verify the source. For operator instructions, trace prerequisites, commands and resulting state. |
+| Dependencies | Why does the consumer need this change? Inspect manifest and lock changes, features, targets and build prerequisites for the affected artifact. |
 
-Reread the complete diff, including new files. Check for omitted requirements and scope violations; consistency between source, specifications, commands, and CI; accurate links/paths, terminology, and examples; and evidence for validation claims. Remove duplicate rules and unrelated changes before handing the work to independent reviewers.
+## Correctness and Simplification
 
-## C. Independent Review
+Trace a claimed guarantee to the point where it takes effect. Inspect the implementation, callers, tests and relevant CI conditions. For a test named end-to-end, identify its actual entry point and assertion. For a running-job metric, check whether executions that bypass the semaphore are included.
 
-The correctness reviewer independently reads the final diff, source, manifests, and relevant tests/CI, checking descriptions, contracts, commands, platform claims, and check logic. The simplification reviewer checks rule ownership, duplication, reading cost, necessity, and maintenance burden. Reviewers are read-only: they do not edit files, stage, or commit. Return findings to the implementer. Each review presents its conclusions in this order:
+In both local and PR reviews, identify who uses new code and what would change if it were removed. For repeated state, find its writers, readers and invalidation paths. For polling or retries, identify what can make progress, what waits when idle and what stops the work. Before suggesting removal, account for cleanup on early return, platform branches, serialized fields and external consumers. A thin guard may own the only permit release.
 
-1. Purpose and scope of the change.
-2. Whether the requirement and approach are reasonable.
-3. Concrete findings: file and location, trigger or contradictory evidence, actual impact, severity, and the smallest correction.
-4. Validation performed and its limitations.
+For substantive changes across crates, external contracts, scheduling, storage, process lifecycles or governance, use a coordinator, one writer and independent correctness and simplification reviewers when delegation is authorized and available. Reviewers are read-only and return findings to the writer. When working alone, report which checks were performed and the limits of independence.
 
-Distinguish required fixes from optional suggestions. Explicitly state when there are no findings; do not invent findings to satisfy the format or report only “passed.”
+## Reporting Findings
 
-## D. Corrections and Follow-Up Review
+Give the purpose and scope, assess the approach, then report findings and validation limits. For each finding, identify the location, reachable trigger, impact, supporting evidence and smallest correction. Distinguish newly introduced issues from inherited ones.
+
+- Recommend blocking for a concrete defect or a broken commitment. Base severity on reachability and impact.
+- For an evidence gap, state which promise remains unverified and why that matters. The maintainer decides whether further evidence is needed.
+- Local reviews may group safe, optional simplifications. In public reviews, comment when the benefit is concrete, such as removing divergent state, repeated writes or a cleanup path that callers can miss. Omit style preferences. A reachable idle loop that consumes resources is a correctness finding when its impact is established.
+
+If there are no actionable findings, say so and identify material gaps.
+
+## Corrections and Follow-Up Review
 
 The coordinator consolidates findings. The implementer marks each as “fixed,” “no change needed” with evidence, or “out of scope; follow up separately.” A product behavior issue does not automatically authorize expanding a governance task. After corrections, self-review the complete final diff again. The original reviewers verify closure and adjacent effects; substantive structural or contract changes require renewed review of affected areas. Changes made after review invalidate the previous approval for those changes. Avoid unproductive cycles: follow-up review should be driven by actual edits, unresolved findings, or new risks.
 
 When commits are authorized, the coordinator states each commit's purpose, title, files/hunks, dependency order, and validation evidence. The correctness reviewer checks that intermediate states remain complete; the simplification reviewer checks for excessive fragmentation or mixed purposes. The sole implementer performs Git writes and verifies the staged candidate and final tree under the [contribution guide](../CONTRIBUTING.md).
 
-## E. Completion Criteria
+## Completion Criteria
 
 All required fixes within scope are closed; significant disagreements have evidence-backed dispositions; necessary checks pass or specific reasons for non-completion are recorded; and documentation, examples, and checks match the final changes. Assess each task requirement rather than substituting “it compiles” or “the reviewer found no issues.” The final record includes changed scope, validation and limitations, finding dispositions, follow-up items, and separate local and remote delivery states.
