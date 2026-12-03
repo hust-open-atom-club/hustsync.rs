@@ -1,6 +1,6 @@
 # Review Guide
 
-Review the requested candidate and follow the relevant [technical scope](../docs/README.md#technical-scope). Bind a PR review to its base and head. Review the full merge diff by default. If the request narrows the scope, identify the subset reviewed. Attribute findings to the feature, a prerequisite commit, or their interaction. Count the same code and trigger once when summarizing related PRs.
+Review the requested candidate and follow the relevant [technical scope](../docs/README.md#technical-scope). Bind a PR review to its base and head. Review the full merge diff by default. If the request narrows the scope, identify the subset reviewed. Count the same code and trigger once when summarizing related PRs.
 
 ## Change Intent
 
@@ -25,7 +25,7 @@ For substantive changes across crates, external contracts, scheduling, storage, 
 
 ## Reporting Findings
 
-Give the purpose and scope, assess the approach, then report findings and validation limits. For each finding, identify the location, reachable trigger, impact, supporting evidence and smallest correction. Distinguish newly introduced issues from inherited ones.
+Give the purpose and scope, assess the approach, then report findings and validation limits. For each finding, identify the location, reachable trigger, impact, supporting evidence and smallest correction. For a finding in prerequisite code, explain how the current feature triggers or amplifies the issue, or identify it as inherited if it occurs independently. Point to the caller or commit that supports that attribution.
 
 - Recommend blocking for a concrete defect or a broken commitment. Base severity on reachability and impact.
 - For an evidence gap, state which promise remains unverified and why that matters. The maintainer decides whether further evidence is needed.
