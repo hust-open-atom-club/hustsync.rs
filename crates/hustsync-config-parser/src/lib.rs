@@ -849,7 +849,8 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
 
     if is_rsync_family {
         if let Some(upstream) = mirror.upstream.as_deref() {
-            if !upstream.ends_with('/') {
+            let has_sep = upstream.ends_with('/') || (cfg!(windows) && upstream.ends_with('\\'));
+            if !has_sep {
                 return Err(ConfigError::InvalidValue {
                     field: format!("mirrors.{label}.upstream"),
                     reason: format!("rsync upstream must end with `/`, e.g. `{upstream}/`"),

@@ -106,6 +106,34 @@ impl CommonProviderConfig {
         }
     }
 
+    /// Spawns `cmd` and hands the child to the runner, killing it if that fails.
+    pub(crate) async fn spawn(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        #[cfg(windows)]
+        let suspended = matches!(self.runner, Runner::Cgroup(_, _));
+        #[cfg(windows)]
+        if suspended {
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        }
+
+        let mut child = cmd.spawn()?;
+        if let Err(e) = self.runner.adopt(&self.name, &child) {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        #[cfg(windows)]
+        if suspended
+            && let Some(pid) = child.id()
+            && let Err(e) = crate::cgroup::resume_process(pid)
+        {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        Ok(child)
+    }
+
     /// Stops the running job.
     pub(crate) async fn stop(&self, pgid: &AtomicU32) {
         self.runner.stop(&self.name, pgid).await;
@@ -541,7 +569,7 @@ pub(crate) async fn spawn_checked(
         let _ = common.runner.finish(&common.name).await;
         return Err(ProviderError::Terminated);
     }
-    match cmd.spawn() {
+    match common.spawn(cmd).await {
         Ok(child) => Ok(child),
         Err(err) => {
             let _ = common.runner.finish(&common.name).await;

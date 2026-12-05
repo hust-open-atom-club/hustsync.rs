@@ -14,7 +14,7 @@ use hustsync_internal::util::expand_tilde;
 use tokio::process::Command;
 
 use super::ProviderError;
-use crate::cgroup::{self, Cgroups};
+use crate::cgroup::Cgroups;
 
 /// How a provider's command is launched.
 #[derive(Debug, Default)]
@@ -125,25 +125,38 @@ impl Runner {
             cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into));
         }
         if let Self::Cgroup(cg, mem) = self {
-            cgroup::attach(&mut cmd, &cg.create(job.name, *mem).await?)?;
+            cg.enter(job.name, *mem, &mut cmd).await?;
         }
         Ok(cmd)
     }
 
-    /// Stops the running job: `docker stop` for containers, then the process group.
+    /// Hands a spawned child to its cgroup where it cannot join before exec.
+    pub fn adopt(&self, name: &str, child: &tokio::process::Child) -> io::Result<()> {
+        match self {
+            Self::Cgroup(cg, _) => cg.adopt(name, child),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stops the running job: `docker stop` or the cgroup first, then the process group.
     pub async fn stop(&self, name: &str, pgid: &AtomicU32) {
-        if let Self::Docker(d) = self {
-            let cname = d.container_name(name);
-            if let Err(e) =
-                docker_checked(&["stop", "-t", "2", &cname], Duration::from_secs(5)).await
-            {
-                tracing::warn!("{e}");
-                if let Err(rm_err) =
-                    docker_checked(&["rm", "-f", &cname], Duration::from_secs(5)).await
+        match self {
+            Self::Docker(d) => {
+                let cname = d.container_name(name);
+                if let Err(e) =
+                    docker_checked(&["stop", "-t", "2", &cname], Duration::from_secs(5)).await
                 {
-                    tracing::warn!("{rm_err}");
+                    tracing::warn!("{e}");
+                    if let Err(rm_err) =
+                        docker_checked(&["rm", "-f", &cname], Duration::from_secs(5)).await
+                    {
+                        tracing::warn!("{rm_err}");
+                    }
                 }
             }
+            #[cfg(windows)]
+            Self::Cgroup(cg, _) => cg.kill(name),
+            _ => {}
         }
         #[cfg(unix)]
         super::terminate_pgid(pgid, name).await;
