@@ -386,10 +386,10 @@ impl JobActor {
                         return Err(ProviderError::Terminated);
                     }
 
-                    let is_last_retry = i == retries - 1;
-                    let is_ready = current_state == STATE_READY;
-
-                    report(SyncStatus::Failed, e.to_string(), is_last_retry && is_ready).await;
+                    if i == retries - 1 {
+                        let is_ready = current_state == STATE_READY;
+                        report(SyncStatus::Failed, e.to_string(), is_ready).await;
+                    }
 
                     if let ProviderError::Terminated = e {
                         return Err(e);
