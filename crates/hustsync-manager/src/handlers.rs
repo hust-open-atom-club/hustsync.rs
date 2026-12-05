@@ -164,6 +164,13 @@ pub async fn flush_disabled_jobs(
 ) -> Response {
     match adapter.flush_disabled_jobs() {
         Ok(_) => {
+            if let Ok(rows) = adapter.list_all_mirror_status() {
+                let live = rows
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.worker.as_str()))
+                    .collect();
+                manager.streaks.retain_keys(&live);
+            }
             refresh_status_file(&manager, adapter.as_ref());
             ok_message("flushed")
         }
@@ -217,6 +224,9 @@ pub async fn update_job_of_worker(
 
     match adapter.update_mirror_status(&worker_id, &mirror_id, status) {
         Ok(new_status) => {
+            manager.streaks.record(&new_status);
+            #[cfg(feature = "metrics")]
+            manager.metrics.record(&worker_id, &mirror_id, &new_status);
             refresh_status_file(&manager, adapter.as_ref());
             ok_json(new_status)
         }
