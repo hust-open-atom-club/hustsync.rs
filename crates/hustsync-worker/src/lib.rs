@@ -644,23 +644,18 @@ impl Worker {
                     continue;
                 };
 
-                // Skip Failed reports for paused/disabled jobs (mirrors Go behaviour).
-                {
-                    let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name) {
-                        let state = job.state();
-                        if msg.status == hustsync_internal::status::SyncStatus::Failed
-                            && (state == crate::job::STATE_PAUSED
-                                || state == crate::job::STATE_DISABLED)
-                        {
-                            tracing::info!(
-                                "Job {} state is {}, skip reporting Failed status",
-                                msg.name,
-                                state
-                            );
-                            continue;
-                        }
-                    }
+                let state = jobs_handle
+                    .read()
+                    .await
+                    .get(&msg.name)
+                    .map(MirrorJob::state);
+                if matches!(state, Some(job::STATE_PAUSED | job::STATE_DISABLED)) {
+                    tracing::info!(
+                        "Job {} is stopped, skip reporting {:?}",
+                        msg.name,
+                        msg.status
+                    );
+                    continue;
                 }
 
                 let smsg = hustsync_internal::msg::MirrorStatus {
@@ -797,12 +792,15 @@ impl Worker {
         tracing::info!("Worker fully stopped.");
     }
 
-    /// Disable and remove a job by name if it exists.
+    /// Disable and remove a job by name if it exists, awaiting its completion.
     async fn disable_and_remove_job(&self, name: &str) -> Option<u32> {
         let job = self.jobs.write().await.remove(name);
         if let Some(job) = job {
             let prev = job.state();
-            let _ = job.send_ctrl(CtrlAction::Disable).await;
+            let notified = job.disabled.notified();
+            if job.send_ctrl(CtrlAction::Disable).await.is_ok() {
+                notified.await;
+            }
             return Some(prev);
         }
         None

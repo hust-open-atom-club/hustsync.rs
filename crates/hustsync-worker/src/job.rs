@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use crate::JobMessage;
 use crate::provider::{MirrorProvider, ProviderError};
@@ -108,11 +109,8 @@ impl Drop for RunningGuard {
     }
 }
 
-struct RunningJob {
-    done: tokio::task::JoinHandle<Result<(), ProviderError>>,
-}
-
-struct SyncRunCtx {
+/// What one sync run takes from its actor.
+struct Run {
     name: Box<str>,
     provider: Arc<dyn MirrorProvider>,
     semaphore: Arc<tokio::sync::Semaphore>,
@@ -120,7 +118,11 @@ struct SyncRunCtx {
     state: Arc<AtomicU32>,
     hooks: Arc<Vec<Arc<dyn crate::hooks::JobHook>>>,
     running: Arc<AtomicUsize>,
-    force: bool,
+}
+
+struct RunningJob {
+    done: tokio::task::JoinHandle<Result<(), ProviderError>>,
+    cancel: CancellationToken,
 }
 
 impl JobActor {
@@ -257,19 +259,23 @@ impl JobActor {
         provider: &dyn MirrorProvider,
         attempt: u32,
         env: std::collections::HashMap<String, String>,
+        cancel: CancellationToken,
     ) -> Result<(), ProviderError> {
-        use crate::provider::RunContext;
-        let ctx = RunContext {
+        let ctx = crate::provider::RunContext {
+            cancel,
             attempt,
             env,
-            ..RunContext::default()
         };
         provider.run(ctx).await
     }
 
     #[allow(clippy::cognitive_complexity)]
-    async fn run_sync_loop(run: SyncRunCtx) -> Result<(), ProviderError> {
-        let SyncRunCtx {
+    async fn run_sync_loop(
+        run: Run,
+        force: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), ProviderError> {
+        let Run {
             name,
             provider,
             semaphore,
@@ -277,24 +283,25 @@ impl JobActor {
             state,
             hooks,
             running,
-            force,
         } = run;
         // 1. Acquire semaphore (Concurrency control)
-        let _permit = if !force {
-            tracing::debug!("Job {} waiting for semaphore...", name);
-            Some(
-                semaphore
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ProviderError::Execution {
-                        code: -1,
-                        msg: "semaphore closed".into(),
-                    })?,
-            )
-        } else {
+        let _permit = if force {
             tracing::info!("Job {} bypassing semaphore (ForceStart)", name);
             None
+        } else {
+            tracing::debug!("Job {} waiting for semaphore...", name);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProviderError::Terminated),
+                permit = semaphore.acquire_owned() => Some(permit.map_err(|_| ProviderError::Execution {
+                    code: -1,
+                    msg: "semaphore closed".into(),
+                })?),
+            }
         };
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Terminated);
+        }
         let _running = RunningGuard::new(running);
 
         let report = |status: SyncStatus, msg: String, schedule: bool| {
@@ -309,6 +316,9 @@ impl JobActor {
             Err((n, e)) => {
                 tracing::warn!("Job {} pre_job hook aborted: {}", name, e);
                 Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::Terminated);
+                }
                 let msg = format!("error exec hook pre_job: {e}");
                 let schedule = state.load(Ordering::Acquire) == STATE_READY;
                 report(SyncStatus::Failed, msg.clone(), schedule).await;
@@ -325,13 +335,20 @@ impl JobActor {
             hook_ctx.attempt = i + 1;
 
             // 3a. pre_exec — may rotate log files, mutate ctx.env / ctx.log_file.
-            let pre_exec_count = match Self::run_pre(PrePhase::PreExec, &hooks, &mut hook_ctx).await
-            {
+            let pre_exec_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProviderError::Terminated),
+                res = Self::run_pre(PrePhase::PreExec, &hooks, &mut hook_ctx) => res,
+            };
+            let pre_exec_count = match pre_exec_res {
                 Ok(n) => n,
                 Err((n, e)) => {
                     tracing::warn!("Job {} pre_exec hook aborted: {}", name, e);
                     Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
                     Self::run_post(PostPhase::PostFail, &hooks, pre_job_count, &mut hook_ctx).await;
+                    if cancel.is_cancelled() {
+                        return Err(ProviderError::Terminated);
+                    }
                     let msg = format!("error exec hook pre_exec: {e}");
                     let schedule = state.load(Ordering::Acquire) == STATE_READY;
                     report(SyncStatus::Failed, msg.clone(), schedule).await;
@@ -343,7 +360,8 @@ impl JobActor {
 
             // 3b. Provider run with hook-injected env.
             let provider_env = hook_ctx.env.clone();
-            let run_result = Self::invoke_provider(provider.as_ref(), i, provider_env).await;
+            let run_result =
+                Self::invoke_provider(provider.as_ref(), i, provider_env, cancel.clone()).await;
 
             // 3c. post_exec always runs, regardless of success/fail.
             Self::run_post(PostPhase::PostExec, &hooks, pre_exec_count, &mut hook_ctx).await;
@@ -373,7 +391,10 @@ impl JobActor {
                         .await;
 
                     let current_state = state.load(Ordering::Acquire);
-                    if current_state == STATE_PAUSED || current_state == STATE_DISABLED {
+                    if cancel.is_cancelled()
+                        || current_state == STATE_PAUSED
+                        || current_state == STATE_DISABLED
+                    {
                         tracing::info!(
                             "Job {} was terminated by user (state {}), not reporting as Failed.",
                             name,
@@ -398,7 +419,7 @@ impl JobActor {
     }
 
     fn spawn_run(&self, force: bool) -> RunningJob {
-        let ctx = SyncRunCtx {
+        let run = Run {
             name: self.name.clone(),
             provider: Arc::clone(&self.provider),
             semaphore: Arc::clone(&self.semaphore),
@@ -406,12 +427,18 @@ impl JobActor {
             state: Arc::clone(&self.state),
             hooks: Arc::clone(&self.hooks),
             running: Arc::clone(&self.running),
-            force,
         };
+        let cancel = CancellationToken::new();
+        let done = tokio::spawn(Self::run_sync_loop(run, force, cancel.clone()));
+        RunningJob { done, cancel }
+    }
 
-        let done = tokio::spawn(async move { Self::run_sync_loop(ctx).await });
-
-        RunningJob { done }
+    /// Cancels a running sync and waits for it to wind down.
+    async fn cancel_run(run: Option<RunningJob>) {
+        if let Some(r) = run {
+            r.cancel.cancel();
+            let _ = r.done.await;
+        }
     }
 
     #[allow(clippy::cognitive_complexity)]
@@ -441,25 +468,16 @@ impl JobActor {
                         match ctrl {
                             CtrlAction::Stop => {
                                 self.state.store(STATE_PAUSED, Ordering::Release);
-                                let _ = self.provider.terminate().await;
-                                if let Some(r) = running.take() {
-                                    let _ = r.done.await;
-                                }
+                                Self::cancel_run(running.take()).await;
                             }
                             CtrlAction::Disable => {
                                 self.state.store(STATE_DISABLED, Ordering::Release);
-                                let _ = self.provider.terminate().await;
-                                if let Some(r) = running.take() {
-                                    let _ = r.done.await;
-                                }
+                                Self::cancel_run(running.take()).await;
                                 self.disabled.notify_waiters();
                             }
                             CtrlAction::Restart => {
                                 tracing::info!("Job {} restarting, terminating current process...", self.name);
-                                let _ = self.provider.terminate().await;
-                                if let Some(r) = running.take() {
-                                    let _ = r.done.await;
-                                }
+                                Self::cancel_run(running.take()).await;
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                                 self.state.store(STATE_READY, Ordering::Release);
                                 running = Some(self.spawn_run(false));
@@ -470,10 +488,7 @@ impl JobActor {
                             }
                             CtrlAction::Halt => {
                                 self.state.store(STATE_HALTING, Ordering::Release);
-                                let _ = self.provider.terminate().await;
-                                if let Some(r) = running.take() {
-                                    let _ = r.done.await;
-                                }
+                                Self::cancel_run(running.take()).await;
                                 return;
                             }
                             _ => {}
