@@ -3,15 +3,15 @@ use std::process::Stdio;
 use async_trait::async_trait;
 use regex::Regex;
 use tokio::fs::{File, create_dir_all};
-use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
-    CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext,
-    impl_provider_getters, inject_provider_env, log_provider_failure, resolve_log_file,
-    run_child_with_cancellation,
+    CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext, arm_cancel,
+    command_cancellable, fire_cancel, impl_provider_getters, log_provider_failure,
+    prepare_cancellable, provider_env, resolve_log_file, run_child_with_cancellation,
 };
 
 pub struct CmdProviderConfig {
@@ -30,6 +30,7 @@ pub struct CmdProvider {
     // We store the running process PGID here so terminate() can kill it
     // without needing to acquire a Mutex that run() might be holding.
     running_pgid: AtomicU32,
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 impl CmdProvider {
@@ -62,6 +63,7 @@ impl CmdProvider {
             size_pattern,
             data_size: Mutex::new(None),
             running_pgid: AtomicU32::new(0),
+            active_cancel: std::sync::Mutex::new(None),
         })
     }
 }
@@ -104,25 +106,28 @@ impl MirrorProvider for CmdProvider {
         let std_out_log = log_file.into_std().await;
         let std_err_log = std_out_log.try_clone()?;
 
-        let mut cmd = Command::new(&self.cmd_args[0]);
-        if self.cmd_args.len() > 1 {
-            cmd.args(&self.cmd_args[1..]);
-        }
-
-        cmd.current_dir(&self.config.common.working_dir)
-            .stdout(Stdio::from(std_out_log))
+        let common = &self.config.common;
+        let (run_cancel, _cancel_guard) = arm_cancel(&self.active_cancel, &ctx.cancel);
+        prepare_cancellable(common, &run_cancel).await?;
+        let env = provider_env(common, &effective_log_file, &ctx.env);
+        let (prog, args) = self
+            .cmd_args
+            .split_first()
+            .ok_or_else(|| ProviderError::Config("Command is empty".into()))?;
+        let mut cmd = command_cancellable(
+            common,
+            prog,
+            args,
+            common.job(&effective_log_file, &env),
+            &run_cancel,
+        )
+        .await?;
+        cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        inject_provider_env(&mut cmd, &self.config.common, &effective_log_file, &ctx.env);
 
         tracing::info!("Starting command provider for {}", self.config.common.name);
 
-        let mut spawned_child = cmd.spawn()?;
+        let mut spawned_child = super::spawn_checked(&mut cmd, &run_cancel, common).await?;
 
         // Record the PID so terminate() can kill it without locks
         if let Some(pid) = spawned_child.id() {
@@ -134,9 +139,9 @@ impl MirrorProvider for CmdProvider {
         let result = match run_child_with_cancellation(
             &mut spawned_child,
             self.config.common.timeout,
-            &ctx.cancel,
+            &run_cancel,
             &self.running_pgid,
-            &self.config.common.name,
+            &self.config.common,
         )
         .await
         {
@@ -205,16 +210,14 @@ impl MirrorProvider for CmdProvider {
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
-        #[cfg(unix)]
-        {
-            if self.running_pgid.load(Ordering::Acquire) != 0 {
-                tracing::warn!(
-                    "Terminating command provider for {}",
-                    self.config.common.name
-                );
-            }
-            super::terminate_pgid(&self.running_pgid, &self.config.common.name).await;
+        fire_cancel(&self.active_cancel);
+        if self.running_pgid.load(Ordering::Acquire) != 0 {
+            tracing::warn!(
+                "Terminating command provider for {}",
+                self.config.common.name
+            );
         }
+        self.config.common.stop(&self.running_pgid).await;
         Ok(())
     }
 
@@ -251,6 +254,7 @@ mod tests {
                 env: HashMap::new(),
                 is_master: true,
                 success_exit_codes: vec![],
+                runner: Default::default(),
             },
             command: command.to_string(),
             fail_on_match: None,
