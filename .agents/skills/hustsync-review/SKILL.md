@@ -19,4 +19,4 @@ Read supporting source from the candidate being reviewed. If checks run against 
 
 Apply the [shared review guide](../../REVIEW.md) and open only the affected [technical scope](../../../docs/README.md#technical-scope). Report the actual review scope and independence. Follow the guide's publication threshold for public reviews.
 
-Return findings to the designated writer. Review authority covers inspection and reporting within the requested scope. Repairs, Git writes, public comments and delegation require the corresponding authorization.
+Return findings to the requester or, during implementation, to the designated writer. Review authority covers inspection and reporting within the requested scope. Repairs, Git writes, public comments and delegation require the corresponding authorization.

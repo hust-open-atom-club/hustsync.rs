@@ -21,7 +21,18 @@ Trace a claimed guarantee to the point where it takes effect. Inspect the implem
 
 In both local and PR reviews, identify who uses new code and what would change if it were removed. For repeated state, find its writers, readers and invalidation paths. For polling or retries, identify what can make progress, what waits when idle and what stops the work. Before suggesting removal, account for cleanup on early return, platform branches, serialized fields and external consumers. A thin guard may own the only permit release.
 
-For substantive changes across crates, external contracts, scheduling, storage, process lifecycles or governance, use a coordinator, one writer and independent correctness and simplification reviewers when delegation is authorized and available. Reviewers are read-only and return findings to the writer. When working alone, report which checks were performed and the limits of independence.
+## Independent Review
+
+For substantive changes across crates, external contracts, scheduling, storage, process lifecycles or governance, the coordinator owns one review cycle when delegation is authorized and available. For implementation, designate one writer for the patch and its corrections. A review-only task has no writer and ends with findings.
+
+Give both reviewers the request, the behavior to preserve, the authorized scope, the same candidate and the checks actually run. Identify a committed candidate by base and head, or a local one by HEAD and a content digest of the in-scope patch, including relevant new files. Start each reviewer with independent context. They may work in parallel and return findings without editing.
+
+| Reviewer | Question to answer |
+| --- | --- |
+| Correctness | Which caller, input or failure path would contradict the promised result? Trace it to the observable effect and identify what the tests exercise. |
+| Simplification | Which responsibility, state or branch could be removed while preserving the contract? Check callers and cleanup paths before proposing the smaller change. |
+
+When delegation is unavailable, report the checks actually performed and the missing independent review.
 
 ## Reporting Findings
 

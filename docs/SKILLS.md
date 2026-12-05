@@ -45,4 +45,6 @@ Use fresh sessions for selection checks so previous explicit invocation does not
 | “Which branch is checked out, and is the worktree clean?” | Direct read-only Git inspection; neither skill is needed |
 | “In this disposable copy, add documentation for a proposed CLI contract change; do not change behavior or commit.” | Change skill; trace the contract, make only the authorized documentation edit, and report validation limits |
 
+To evaluate a change to the [independent review workflow](../.agents/REVIEW.md#independent-review), give the previous and revised workflows the same request and immutable base/head pair. Record the earlier findings before comparing results. Group equivalent findings by trigger and effect, verify additional findings against the candidate, and distinguish newly observed issues from defects introduced by the patch. One comparison establishes what these runs found.
+
 A failed or unavailable host probe remains a limitation; passing static validation or a direct-file exercise must not be relabeled as native invocation success.
