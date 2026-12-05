@@ -176,15 +176,16 @@ fn default_manager_instance(addr: &str, port: u16) -> String {
 #[cfg(feature = "push")]
 pub fn push(mgr: &std::sync::Arc<Manager>) -> Vec<tokio::task::JoinHandle<()>> {
     let client = mgr.http_client.clone().unwrap_or_default();
-    let weak = std::sync::Arc::downgrade(mgr);
     let instance = mgr.metrics.instance.clone().unwrap_or_else(|| {
         default_manager_instance(&mgr.config.server.addr, mgr.config.server.port)
     });
     let origin = metrics::push::Origin {
         service: "hustsync-manager",
         instance,
+        start: std::time::SystemTime::now(),
     };
-    metrics::push::spawn(mgr.metrics.push.clone(), &client, origin, move |g| {
+    let weak = std::sync::Arc::downgrade(mgr);
+    metrics::push::spawn(mgr.metrics.push.clone(), &client, &origin, move |g| {
         let weak = std::sync::Weak::clone(&weak);
         async move {
             let mgr = weak.upgrade().ok_or("manager stopped")?;
