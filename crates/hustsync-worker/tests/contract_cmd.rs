@@ -59,6 +59,7 @@ mod contract_cmd {
             running: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             concurrent: 1,
             reload_tx: None,
+            metrics: Default::default(),
         })
     }
 
@@ -80,6 +81,7 @@ mod contract_cmd {
             running: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             concurrent: 1,
             reload_tx: None,
+            metrics: Default::default(),
         });
         (state, rx)
     }
@@ -370,6 +372,7 @@ mod contract_cmd {
             running: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             concurrent: 1,
             reload_tx: Some(reload_tx),
+            metrics: Default::default(),
         });
 
         let (status, body) = post_cmd(state, worker_cmd("", CmdVerb::Reload)).await;
@@ -394,6 +397,7 @@ mod contract_cmd {
             running: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             concurrent: 1,
             reload_tx: Some(reload_tx),
+            metrics: Default::default(),
         });
 
         let (status1, body1) = post_cmd(Arc::clone(&state), worker_cmd("", CmdVerb::Reload)).await;
