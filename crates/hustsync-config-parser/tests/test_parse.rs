@@ -608,4 +608,55 @@ api_base_list = ["http://m1:14242", "http://m2:14242"]
             ])
         );
     }
+
+    #[test]
+    fn log_retention_parses_overrides_and_rejects_zero() -> Result<(), Box<dyn std::error::Error>> {
+        let mut f = NamedTempFile::new()?;
+        writeln!(
+            f,
+            r#"
+[global]
+log_retention = 5
+
+[[mirrors]]
+name = "a"
+provider = "rsync"
+upstream = "rsync://up.test/a/"
+
+[[mirrors]]
+name = "b"
+provider = "rsync"
+upstream = "rsync://up.test/b/"
+log_retention = 2
+"#
+        )?;
+        let cfg = hustsync_config_parser::load_worker_config(f.path(), &Default::default())?;
+        assert_eq!(cfg.global.as_ref().and_then(|g| g.log_retention), Some(5));
+        let mirrors = cfg.mirrors.as_ref().ok_or("missing mirrors")?;
+        assert_eq!(mirrors[0].log_retention, None);
+        assert_eq!(mirrors[1].log_retention, Some(2));
+        hustsync_config_parser::validate_worker_config(&cfg)?;
+
+        let mut bad_global = cfg;
+        if let Some(g) = bad_global.global.as_mut() {
+            g.log_retention = Some(0);
+        }
+        assert!(hustsync_config_parser::validate_worker_config(&bad_global).is_err());
+
+        let mut f_bad = NamedTempFile::new()?;
+        writeln!(
+            f_bad,
+            r#"
+[[mirrors]]
+name = "a"
+provider = "rsync"
+upstream = "rsync://up.test/a/"
+log_retention = 0
+"#
+        )?;
+        let bad_mirror =
+            hustsync_config_parser::load_worker_config(f_bad.path(), &Default::default())?;
+        assert!(hustsync_config_parser::validate_worker_config(&bad_mirror).is_err());
+        Ok(())
+    }
 }
