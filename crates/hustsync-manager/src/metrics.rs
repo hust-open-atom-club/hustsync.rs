@@ -11,8 +11,8 @@ use hustsync_internal::{
     metrics::{
         self, Board, Families, Res,
         prometheus::{
-            GaugeVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, core::Collector,
-            proto::MetricFamily,
+            GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+            Registry, core::Collector, proto::MetricFamily,
         },
     },
     msg::{MirrorStatus, WorkerStatus},
@@ -23,6 +23,12 @@ use tokio::task::JoinSet;
 use crate::Manager;
 
 const MIRROR: [&str; 2] = ["mirror", "worker"];
+
+/// Bucket bounds of `hustsync_sync_duration_seconds`, one second to one day.
+const TOOK: [f64; 16] = [
+    1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0,
+    28800.0, 43200.0, 86400.0,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Group {
@@ -50,6 +56,8 @@ pub struct Metrics {
     board: Board<Group>,
     syncs: IntCounterVec,
     last_durations: Mutex<HashMap<(String, String), f64>>,
+    attempt_starts: Mutex<HashMap<(String, String), chrono::DateTime<chrono::Utc>>>,
+    took: HistogramVec,
 }
 
 impl Metrics {
@@ -65,22 +73,55 @@ impl Metrics {
             )
             .map_err(bad)?,
             last_durations: Mutex::new(HashMap::new()),
+            attempt_starts: Mutex::new(HashMap::new()),
+            took: HistogramVec::new(
+                HistogramOpts::new(
+                    "hustsync_sync_duration_seconds",
+                    "Durations of finished syncs.",
+                )
+                .buckets(TOOK.to_vec()),
+                &["worker", "result"],
+            )
+            .map_err(bad)?,
         })
     }
 
     /// Counts a finished sync attempt using canonical path identifiers.
     pub fn record(&self, worker: &str, mirror: &str, s: &MirrorStatus) {
+        let key = (mirror.to_owned(), worker.to_owned());
+        if matches!(s.status, SyncStatus::PreSyncing | SyncStatus::Syncing) {
+            if let Ok(mut starts) = self.attempt_starts.lock()
+                && (s.status == SyncStatus::Syncing || !starts.contains_key(&key))
+            {
+                starts.insert(key, chrono::Utc::now());
+            }
+            return;
+        }
         if !matches!(s.status, SyncStatus::Success | SyncStatus::Failed) {
             return;
         }
+        let result = s.status.as_str();
         self.syncs
-            .with_label_values(&[mirror, worker, s.status.as_str()])
+            .with_label_values(&[mirror, worker, result])
             .inc();
+        let attempt_start = self
+            .attempt_starts
+            .lock()
+            .ok()
+            .and_then(|mut starts| starts.remove(&key))
+            .unwrap_or(s.last_started);
+        if attempt_start.timestamp() > 0
+            && let Ok(d) = (s.last_ended - attempt_start).to_std()
+        {
+            self.took
+                .with_label_values(&[worker, result])
+                .observe(d.as_secs_f64());
+        }
         if s.last_started.timestamp() > 0
             && let Ok(d) = (s.last_ended - s.last_started).to_std()
             && let Ok(mut guard) = self.last_durations.lock()
         {
-            guard.insert((mirror.to_owned(), worker.to_owned()), d.as_secs_f64());
+            guard.insert(key, d.as_secs_f64());
         }
     }
 }
@@ -93,7 +134,7 @@ pub async fn gather(mgr: &Manager, g: Group) -> Res<Families> {
             match g {
                 Group::Mirrors => mirrors(mgr),
                 Group::Workers => workers(mgr).await,
-                Group::Syncs => Ok(m.syncs.collect()),
+                Group::Syncs => Ok([m.syncs.collect(), m.took.collect()].concat()),
                 Group::Process => metrics::process(),
             }
         })
@@ -168,6 +209,24 @@ fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
             &["mirror", "worker", "status"],
         )?,
     )?;
+    let state = add(
+        &reg,
+        IntGaugeVec::new(
+            Opts::new(
+                "hustsync_mirror_state",
+                "Status: 0 none, 1 failed, 2 success, 3 syncing, 4 pre-syncing, 5 paused, 6 disabled.",
+            ),
+            &MIRROR,
+        )?,
+    )?;
+    let info = add(
+        &reg,
+        IntGaugeVec::new(
+            Opts::new("hustsync_mirror_info", "Upstream and role of each mirror."),
+            &["mirror", "worker", "upstream", "role"],
+        )?,
+    )?;
+    let size = gauge(&reg, "hustsync_mirror_size_bytes", "Size of the mirror.")?;
     let took = gauge(
         &reg,
         "hustsync_mirror_sync_duration_seconds",
@@ -178,18 +237,34 @@ fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
         "hustsync_mirror_last_success_timestamp_seconds",
         "Unix time of the last successful sync.",
     )?;
+    let next = gauge(
+        &reg,
+        "hustsync_mirror_next_sync_timestamp_seconds",
+        "Unix time of the next scheduled sync.",
+    )?;
     let cached_durations = mgr
         .metrics
         .last_durations
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+
     for m in &mirrors {
         let labels = [m.name.as_str(), &m.worker];
         by_status.with_label_values(&[m.status.as_str()]).inc();
         mirror_status
             .with_label_values(&[m.name.as_str(), &m.worker, m.status.as_str()])
             .set(1);
+        let code = SyncStatus::ALL.iter().position(|s| *s == m.status);
+        state
+            .with_label_values(&labels)
+            .set(i64::try_from(code.unwrap_or_default())?);
+        let role = if m.is_master { "master" } else { "slave" };
+        info.with_label_values(&[m.name.as_str(), &m.worker, &m.upstream, role])
+            .set(1);
+        if let Ok(b) = parse_size::parse_size(m.size.replace(',', "")) {
+            size.with_label_values(&labels).set(b as f64);
+        }
         let dur = cached_durations
             .get(&(m.name.clone(), m.worker.clone()))
             .copied()
@@ -202,10 +277,10 @@ fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
         if let Some(secs) = dur {
             took.with_label_values(&labels).set(secs);
         }
-        if m.last_update.timestamp() > 0 {
-            fresh
-                .with_label_values(&labels)
-                .set(m.last_update.timestamp() as f64);
+        for (g, t) in [(&fresh, m.last_update), (&next, m.next_scheduled)] {
+            if t.timestamp() > 0 {
+                g.with_label_values(&labels).set(t.timestamp() as f64);
+            }
         }
     }
     Ok(reg.gather())
@@ -228,6 +303,22 @@ async fn workers(mgr: &Manager) -> Res<Vec<MetricFamily>> {
         worker_up
             .with_label_values(&[id.as_str()])
             .set(i64::from(*ok));
+    }
+    let seen = add(
+        &reg,
+        GaugeVec::new(
+            Opts::new(
+                "hustsync_worker_last_online_timestamp_seconds",
+                "Unix time the worker last reached the manager.",
+            ),
+            &["worker"],
+        )?,
+    )?;
+    for w in &workers {
+        if w.last_online.timestamp() > 0 {
+            seen.with_label_values(&[w.id.as_str()])
+                .set(w.last_online.timestamp() as f64);
+        }
     }
     add(
         &reg,
