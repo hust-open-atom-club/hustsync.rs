@@ -64,7 +64,7 @@ Pre-hooks run in chain order; post-hooks run in reverse order. A pre-hook failur
 
 ## Startup, Reload, and Failure
 
-Startup currently registers with finite retries per address, reads job status from the first Manager, builds the local queue, reports a snapshot, and starts control HTTP/relay/ticker tasks. Recovered Disabled/Paused jobs stay out of the queue; other recovered jobs are queued at `last_update + interval`. Unknown jobs are queued immediately. Worker does not fetch an executable schedule queue from Manager.
+Startup currently registers with finite retries per address, reads job status from the first Manager, builds the local queue, reports a snapshot, and starts control HTTP/relay/ticker tasks. Recovered Disabled/Paused jobs stay out of the queue; other recovered jobs are queued via `next_run` (`interval` or local-time `cron`). Unknown jobs are queued immediately. Worker does not fetch an executable schedule queue from Manager.
 
 Registration failure is logged and startup continues. A failed status read becomes an empty status list, potentially scheduling every local job immediately. When Manager configuration and an HTTP client exist, a failed report does not prevent rescheduling the job when a message has its `schedule` flag set. Network requests precede rescheduling, however, and may delay it. Without Manager configuration or a client, the relay skips messages entirely, including rescheduling. There is no durable outbox or verified guarantee of eventual report delivery.
 
