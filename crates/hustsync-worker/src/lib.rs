@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub mod error;
 pub mod hooks;
 pub mod job;
+pub mod metrics;
 pub mod provider;
 pub mod schedule;
 pub mod server;
@@ -185,6 +186,8 @@ pub struct Worker {
     pub manager_tx: mpsc::Sender<JobMessage>,
     pub manager_rx: Mutex<Option<mpsc::Receiver<JobMessage>>>,
     pub semaphore: Arc<Semaphore>,
+    pub running: Arc<std::sync::atomic::AtomicUsize>,
+    concurrent: usize,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
 
@@ -224,6 +227,7 @@ impl Worker {
         let mut jobs_map = HashMap::new();
         let mut mirror_configs = HashMap::new();
         let mut handles = JoinSet::new();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         if let Some(mirrors) = &cfg.mirrors {
             for m_cfg in mirrors {
@@ -244,6 +248,7 @@ impl Worker {
                         provider,
                         hooks,
                     );
+                    let actor = actor.with_running(Arc::clone(&running));
                     jobs_map.insert(name.clone(), job);
                     mirror_configs.insert(name.clone(), m_cfg.clone());
                     handles.spawn(actor.run());
@@ -259,6 +264,8 @@ impl Worker {
             manager_tx,
             manager_rx: Mutex::new(Some(manager_rx)),
             semaphore,
+            running,
+            concurrent,
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
             http_client: None,
@@ -455,7 +462,6 @@ impl Worker {
                 let url = format_manager_url(&root, &format!("workers/{}/schedules", worker_name));
                 tokio::spawn({
                     let client = client.clone();
-                    let url = url.clone();
                     let msg = sched_msg.clone();
                     async move {
                         let _ = client.post(&url).json(&msg).send().await;
@@ -531,6 +537,9 @@ impl Worker {
         let app_state = Arc::new(server::AppState {
             jobs: Arc::clone(&self.jobs),
             schedule_queue: Arc::clone(&self.schedule_queue),
+            semaphore: Arc::clone(&self.semaphore),
+            running: Arc::clone(&self.running),
+            concurrent: self.concurrent,
             reload_tx,
         });
         let app = server::make_http_server(app_state);
@@ -785,6 +794,7 @@ impl Worker {
             provider,
             hooks,
         );
+        let actor = actor.with_running(Arc::clone(&self.running));
 
         if initial_state == crate::job::STATE_DISABLED {
             job.set_state(crate::job::STATE_DISABLED);
