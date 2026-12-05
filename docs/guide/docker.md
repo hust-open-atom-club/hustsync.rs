@@ -21,7 +21,7 @@ docker_options = ["--entrypoint="]
 memory_limit = "2G"
 ```
 
-A mirror runs in a container only when `[docker] enable` is true and it sets `docker_image`; other mirrors run on the host as usual.
+A mirror runs in a container only when `[docker] enable` is true and it sets `docker_image`; other mirrors run on the host as usual. Docker takes precedence over cgroups.
 
 ## How it runs
 
