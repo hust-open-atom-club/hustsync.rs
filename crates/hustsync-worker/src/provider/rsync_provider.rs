@@ -10,8 +10,9 @@ use hustsync_internal::util::translate_rsync_exit_status;
 
 use super::{
     BASE_RSYNC_ARGS, CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext,
-    arm_cancel, fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable,
-    resolve_log_file, rsync_env, run_child_with_cancellation, store_rsync_data_size,
+    arm_cancel, command_cancellable, fire_cancel, impl_provider_getters, log_provider_failure,
+    prepare_cancellable, resolve_log_file, rsync_env, run_child_with_cancellation,
+    store_rsync_data_size,
 };
 
 pub struct RsyncProviderConfig {
@@ -151,23 +152,20 @@ impl MirrorProvider for RsyncProvider {
             &effective_log_file,
             &ctx.env,
         );
-        let mut cmd = common.runner.command(
+        let mut cmd = command_cancellable(
+            common,
             &self.config.command,
             &self.build_args(),
             common.job(&effective_log_file, &env),
-        );
+            &run_cancel,
+        )
+        .await?;
         cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
         tracing::info!("Starting rsync provider for {}", self.config.common.name);
 
-        let mut spawned_child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                self.running_pgid.store(0, Ordering::Release);
-                return Err(ProviderError::Io(err));
-            }
-        };
+        let mut spawned_child = super::spawn_checked(&mut cmd, &run_cancel, common).await?;
 
         if let Some(pid) = spawned_child.id() {
             self.running_pgid.store(pid, Ordering::Release);

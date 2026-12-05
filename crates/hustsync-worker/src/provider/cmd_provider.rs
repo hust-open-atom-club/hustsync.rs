@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext, arm_cancel,
-    fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable, provider_env,
-    resolve_log_file, run_child_with_cancellation,
+    command_cancellable, fire_cancel, impl_provider_getters, log_provider_failure,
+    prepare_cancellable, provider_env, resolve_log_file, run_child_with_cancellation,
 };
 
 pub struct CmdProviderConfig {
@@ -114,15 +114,20 @@ impl MirrorProvider for CmdProvider {
             .cmd_args
             .split_first()
             .ok_or_else(|| ProviderError::Config("Command is empty".into()))?;
-        let mut cmd = common
-            .runner
-            .command(prog, args, common.job(&effective_log_file, &env));
+        let mut cmd = command_cancellable(
+            common,
+            prog,
+            args,
+            common.job(&effective_log_file, &env),
+            &run_cancel,
+        )
+        .await?;
         cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
         tracing::info!("Starting command provider for {}", self.config.common.name);
 
-        let mut spawned_child = cmd.spawn()?;
+        let mut spawned_child = super::spawn_checked(&mut cmd, &run_cancel, common).await?;
 
         // Record the PID so terminate() can kill it without locks
         if let Some(pid) = spawned_child.id() {
