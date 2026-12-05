@@ -107,7 +107,7 @@ use_ipv4 = true
         assert_eq!(mirror.use_ipv4, Some(true));
     }
 
-    /// track-B hooks (cgroup/docker/zfs/btrfs) must
+    /// track-B hooks (zfs/btrfs) must
     /// error at parse time, never silently accepted. `deny_unknown_fields`
     /// on `MirrorConfig` is what enforces this; the test pins the
     /// rejection so a future struct change that relaxes the guard
@@ -122,7 +122,7 @@ use_ipv4 = true
 name = "m1"
 provider = "rsync"
 upstream = "rsync://example.test/m1/"
-docker_image = "ghcr.io/example/rsync:latest"
+snapshot_path = "/srv/snapshots"
 "#
         )
         .unwrap();
@@ -204,7 +204,7 @@ dangerous_global_rsync_success_exit_codes = [0, 1, 23]
             r#"
 [[mirrors]]
 name = "archlinux"
-docker_image = "ghcr.io/example/rsync:latest"
+snapshot_path = "/srv/snapshots"
 "#
         )
         .unwrap();
@@ -231,7 +231,7 @@ docker_image = "ghcr.io/example/rsync:latest"
             r#"
 [[mirrors]]
 name = "archlinux"
-docker_image = "ghcr.io/example/rsync:latest"
+snapshot_path = "/srv/snapshots"
 "#
         )
         .unwrap();
@@ -607,5 +607,50 @@ api_base_list = ["http://m1:14242", "http://m2:14242"]
                 "http://m2:14242".to_string()
             ])
         );
+    }
+
+    #[test]
+    fn cron_inheritance_and_impossible_schedule_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut f = NamedTempFile::new()?;
+        writeln!(
+            f,
+            r#"
+[[mirrors]]
+name = "parent"
+provider = "rsync"
+cron = "0 2 * * *"
+
+[[mirrors.mirrors]]
+name = "inherits_cron"
+upstream = "rsync://up.test/a/"
+
+[[mirrors.mirrors]]
+name = "overrides_with_interval"
+upstream = "rsync://up.test/b/"
+interval = 30
+"#
+        )?;
+        let cfg = hustsync_config_parser::load_worker_config(f.path(), &Default::default())?;
+        hustsync_config_parser::validate_worker_config(&cfg)?;
+        let mirrors = cfg.mirrors.as_ref().ok_or("missing mirrors")?;
+        assert!(mirrors[0].cron.is_some());
+        assert!(mirrors[1].cron.is_none());
+        assert_eq!(mirrors[1].retry.as_ref().and_then(|r| r.interval), Some(30));
+
+        let mut f_bad = NamedTempFile::new()?;
+        writeln!(
+            f_bad,
+            r#"
+[[mirrors]]
+name = "never"
+provider = "rsync"
+upstream = "rsync://up.test/a/"
+cron = "0 0 31 2 *"
+"#
+        )?;
+        let bad = hustsync_config_parser::load_worker_config(f_bad.path(), &Default::default())?;
+        assert!(hustsync_config_parser::validate_worker_config(&bad).is_err());
+        Ok(())
     }
 }
