@@ -164,6 +164,13 @@ pub async fn flush_disabled_jobs(
 ) -> Response {
     match adapter.flush_disabled_jobs() {
         Ok(_) => {
+            if let Ok(rows) = adapter.list_all_mirror_status() {
+                let live = rows
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.worker.as_str()))
+                    .collect();
+                manager.streaks.retain_keys(&live);
+            }
             refresh_status_file(&manager, adapter.as_ref());
             ok_message("flushed")
         }
