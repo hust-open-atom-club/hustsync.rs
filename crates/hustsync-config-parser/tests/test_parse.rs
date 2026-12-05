@@ -659,4 +659,33 @@ log_retention = 0
         assert!(hustsync_config_parser::validate_worker_config(&bad_mirror).is_err());
         Ok(())
     }
+
+    #[test]
+    fn log_gzip_parses_and_overrides() -> Result<(), Box<dyn std::error::Error>> {
+        let mut f = NamedTempFile::new()?;
+        writeln!(
+            f,
+            r#"
+[global]
+log_gzip = true
+
+[[mirrors]]
+name = "a"
+provider = "rsync"
+upstream = "rsync://up.test/a/"
+
+[[mirrors]]
+name = "b"
+provider = "rsync"
+upstream = "rsync://up.test/b/"
+log_gzip = false
+"#
+        )?;
+        let cfg = hustsync_config_parser::load_worker_config(f.path(), &Default::default())?;
+        assert_eq!(cfg.global.as_ref().and_then(|g| g.log_gzip), Some(true));
+        let mirrors = cfg.mirrors.as_ref().ok_or("missing mirrors")?;
+        assert_eq!(mirrors[0].log_gzip, None);
+        assert_eq!(mirrors[1].log_gzip, Some(false));
+        Ok(())
+    }
 }
