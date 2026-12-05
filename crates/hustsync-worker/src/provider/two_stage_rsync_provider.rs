@@ -4,16 +4,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::fs::{File, OpenOptions, create_dir_all};
-use tokio::process::Command;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use hustsync_internal::util::translate_rsync_exit_status;
 
 use super::{
     BASE_RSYNC_ARGS, BASE_RSYNC_STAGE1_ARGS, CommonProviderConfig, MirrorProvider, ProviderError,
-    ProviderType, RunContext, impl_provider_getters, inject_provider_env, log_provider_failure,
-    resolve_log_file, run_child_with_cancellation, store_rsync_data_size,
+    ProviderType, RunContext, arm_cancel, command_cancellable, fire_cancel, impl_provider_getters,
+    log_provider_failure, prepare_cancellable, resolve_log_file, rsync_env, rsync_path,
+    run_child_with_cancellation, store_rsync_data_size,
 };
 
 /// Stage-1 filter rules for the `debian` profile.
@@ -92,11 +92,14 @@ pub struct TwoStageRsyncProvider {
     /// PID of the currently running rsync process group.
     /// 0 = not running, u32::MAX = spawning (transient), otherwise live pgid.
     running_pgid: AtomicU32,
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 impl TwoStageRsyncProvider {
     pub fn new(mut config: TwoStageRsyncProviderConfig) -> Result<Self, ProviderError> {
-        if !config.common.upstream_url.ends_with('/') {
+        let has_sep = config.common.upstream_url.ends_with('/')
+            || (cfg!(windows) && config.common.upstream_url.ends_with('\\'));
+        if !has_sep {
             return Err(ProviderError::Config(
                 "rsync upstream URL should end with /".into(),
             ));
@@ -122,6 +125,7 @@ impl TwoStageRsyncProvider {
             data_size: Mutex::new(None),
             run_lock: Mutex::new(()),
             running_pgid: AtomicU32::new(0),
+            active_cancel: std::sync::Mutex::new(None),
         })
     }
 
@@ -182,8 +186,14 @@ impl TwoStageRsyncProvider {
         }
 
         // Positional args
-        options.push(self.config.common.upstream_url.clone());
-        options.push(self.config.common.working_dir.clone());
+        options.push(rsync_path(
+            &self.config.command,
+            &self.config.common.upstream_url,
+        ));
+        options.push(rsync_path(
+            &self.config.command,
+            &self.config.common.working_dir,
+        ));
 
         Ok(options)
     }
@@ -198,31 +208,69 @@ impl TwoStageRsyncProvider {
         log_file: &mut File,
         effective_log_file: &str,
         ctx: &RunContext,
+        run_cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(), ProviderError> {
         let args = self.build_args_for_stage(stage)?;
 
         let std_out_log = log_file.try_clone().await?.into_std().await;
         let std_err_log = log_file.try_clone().await?.into_std().await;
 
-        let mut cmd = Command::new(&self.config.command);
-        cmd.args(&args)
-            .current_dir(&self.config.common.working_dir)
-            .stdout(Stdio::from(std_out_log))
+        let common = &self.config.common;
+        let total_timeout = common.timeout;
+        let prep_res = if let Some(d) = deadline {
+            let rem = d.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                Err(ProviderError::Timeout(total_timeout))
+            } else {
+                tokio::time::timeout(rem, prepare_cancellable(common, run_cancel))
+                    .await
+                    .map_err(|_| ProviderError::Timeout(total_timeout))
+                    .and_then(|r| r)
+            }
+        } else {
+            prepare_cancellable(common, run_cancel).await
+        };
+        if let Err(err) = prep_res {
+            self.running_pgid.store(0, Ordering::Release);
+            return Err(err);
+        }
+        let env = rsync_env(
+            common,
+            self.config.username.as_ref(),
+            self.config.password.as_ref(),
+            effective_log_file,
+            &ctx.env,
+        );
+        let mut cmd = match command_cancellable(
+            common,
+            &self.config.command,
+            &args,
+            common.job(effective_log_file, &env),
+            run_cancel,
+        )
+        .await
+        {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.running_pgid.store(0, Ordering::Release);
+                return Err(err);
+            }
+        };
+        cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        if let Some(user) = &self.config.username {
-            cmd.env("USER", user);
-        }
-        if let Some(password) = &self.config.password {
-            cmd.env("RSYNC_PASSWORD", password);
-        }
-
-        inject_provider_env(&mut cmd, &self.config.common, effective_log_file, &ctx.env);
+        let stage_timeout = match deadline {
+            None => Duration::ZERO,
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    let _ = common.runner.finish(&common.name).await;
+                    return Err(ProviderError::Timeout(total_timeout));
+                }
+                rem
+            }
+        };
 
         tracing::info!(
             "Starting two-stage-rsync provider for {} (stage {})",
@@ -230,11 +278,11 @@ impl TwoStageRsyncProvider {
             stage
         );
 
-        let mut spawned_child = match cmd.spawn() {
+        let mut spawned_child = match super::spawn_checked(&mut cmd, run_cancel, common).await {
             Ok(child) => child,
             Err(err) => {
                 self.running_pgid.store(0, Ordering::Release);
-                return Err(ProviderError::Io(err));
+                return Err(err);
             }
         };
 
@@ -248,13 +296,12 @@ impl TwoStageRsyncProvider {
             });
         }
 
-        // No per-stage timeout — the outer run() wraps both stages in the shared budget.
         let wait_result = match run_child_with_cancellation(
             &mut spawned_child,
-            std::time::Duration::ZERO,
-            &ctx.cancel,
+            stage_timeout,
+            run_cancel,
             &self.running_pgid,
-            &self.config.common.name,
+            &self.config.common,
         )
         .await
         {
@@ -317,6 +364,7 @@ impl MirrorProvider for TwoStageRsyncProvider {
             return Err(ProviderError::AlreadyRunning);
         }
         self.running_pgid.store(u32::MAX, Ordering::Release);
+        let _pgid_guard = super::PgidGuard(&self.running_pgid);
 
         {
             let mut size_guard = self.data_size.lock().await;
@@ -342,28 +390,40 @@ impl MirrorProvider for TwoStageRsyncProvider {
         use tokio::io::AsyncSeekExt;
         log_file.seek(std::io::SeekFrom::End(0)).await?;
 
-        // Wrap the entire two-stage run in a single timeout budget.
-        let run_body = async {
-            // Stage 1: quick sync of metadata-critical files
-            self.run_stage(1, &mut log_file, &effective_log_file, &ctx)
-                .await?;
-            // Stage 2: full sync — only reached if stage 1 succeeded
-            self.run_stage(2, &mut log_file, &effective_log_file, &ctx)
-                .await
-        };
+        let (run_cancel, _cancel_guard) = arm_cancel(&self.active_cancel, &ctx.cancel);
+        let total_timeout = self.config.common.timeout;
+        let deadline =
+            (total_timeout != Duration::ZERO).then(|| tokio::time::Instant::now() + total_timeout);
 
-        let result = if self.config.common.timeout == Duration::ZERO {
-            run_body.await
-        } else {
-            match timeout(self.config.common.timeout, run_body).await {
-                Ok(inner) => inner,
-                Err(_elapsed) => {
-                    tracing::warn!("Timeout occurred for {}", self.config.common.name);
-                    let _ = self.terminate().await;
-                    Err(ProviderError::Timeout(self.config.common.timeout))
-                }
+        let mut result = self
+            .run_stage(
+                1,
+                &mut log_file,
+                &effective_log_file,
+                &ctx,
+                &run_cancel,
+                deadline,
+            )
+            .await;
+        if result.is_ok() {
+            if run_cancel.is_cancelled() {
+                result = Err(ProviderError::Terminated);
+            } else {
+                result = self
+                    .run_stage(
+                        2,
+                        &mut log_file,
+                        &effective_log_file,
+                        &ctx,
+                        &run_cancel,
+                        deadline,
+                    )
+                    .await;
             }
-        };
+        }
+        if matches!(result, Err(ProviderError::Timeout(_))) {
+            result = Err(ProviderError::Timeout(total_timeout));
+        }
 
         self.running_pgid.store(0, Ordering::Release);
 
@@ -375,17 +435,15 @@ impl MirrorProvider for TwoStageRsyncProvider {
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
-        #[cfg(unix)]
-        {
-            let raw = self.running_pgid.load(Ordering::Acquire);
-            if raw != 0 && raw != u32::MAX {
-                tracing::warn!(
-                    "Terminating two-stage-rsync provider for {}",
-                    self.config.common.name
-                );
-            }
-            super::terminate_pgid(&self.running_pgid, &self.config.common.name).await;
+        fire_cancel(&self.active_cancel);
+        let raw = self.running_pgid.load(Ordering::Acquire);
+        if raw != 0 && raw != u32::MAX {
+            tracing::warn!(
+                "Terminating two-stage-rsync provider for {}",
+                self.config.common.name
+            );
         }
+        self.config.common.stop(&self.running_pgid).await;
         Ok(())
     }
 
