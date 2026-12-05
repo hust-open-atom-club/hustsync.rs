@@ -11,9 +11,11 @@ use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub mod cgroup;
 pub mod error;
 pub mod hooks;
 pub mod job;
+pub mod metrics;
 pub mod provider;
 pub mod schedule;
 pub mod server;
@@ -62,11 +64,24 @@ fn resolve_api_bases(cfg: &hustsync_config_parser::WorkerManagerConfig) -> Vec<S
 }
 
 /// Attempt to POST `msg` to `url` up to 10 times (1 s between attempts).
-/// Returns `true` on the first successful response.
-async fn try_register(client: &Client, url: &str, msg: &WorkerStatus) -> bool {
+/// Returns `true` on the first successful response, or `false` on failure/cancellation.
+async fn try_register(
+    client: &Client,
+    url: &str,
+    msg: &WorkerStatus,
+    exit_token: &CancellationToken,
+) -> bool {
     let mut retries = 10u32;
     while retries > 0 {
-        if let Ok(resp) = client.post(url).json(msg).send().await
+        if exit_token.is_cancelled() {
+            return false;
+        }
+        let send_res = tokio::select! {
+            biased;
+            () = exit_token.cancelled() => return false,
+            res = client.post(url).json(msg).send() => res,
+        };
+        if let Ok(resp) = send_res
             && resp.status().is_success()
         {
             tracing::info!("Successfully registered to manager: {}", url);
@@ -74,7 +89,11 @@ async fn try_register(client: &Client, url: &str, msg: &WorkerStatus) -> bool {
         }
         retries -= 1;
         if retries > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                biased;
+                () = exit_token.cancelled() => return false,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     }
     false
@@ -185,6 +204,10 @@ pub struct Worker {
     pub manager_tx: mpsc::Sender<JobMessage>,
     pub manager_rx: Mutex<Option<mpsc::Receiver<JobMessage>>>,
     pub semaphore: Arc<Semaphore>,
+    pub running: Arc<std::sync::atomic::AtomicUsize>,
+    concurrent: usize,
+    cgroups: Option<Arc<cgroup::Cgroups>>,
+    metrics: Arc<metrics::Metrics>,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
 
@@ -192,7 +215,8 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new(mut cfg: WorkerConfig) -> Self {
+    /// Builds the worker; fails when `[cgroup]` is enabled but unusable.
+    pub fn new(mut cfg: WorkerConfig) -> std::io::Result<Self> {
         // Ignore SIGPIPE process-wide: a broken pipe from an rsync (or other)
         // child must not terminate the worker. Providers already observe
         // child exit status and surface errors through ProviderError.
@@ -214,7 +238,25 @@ impl Worker {
 
         let cfg = Arc::new(cfg);
 
+        let needs_cgroup = cfg.mirrors.as_ref().is_some_and(|ms| {
+            ms.iter()
+                .any(|m| !provider::runner::uses_docker(cfg.docker.as_ref(), m))
+        });
+        let worker_name = cfg
+            .global
+            .as_ref()
+            .and_then(|g| g.name.as_deref())
+            .unwrap_or("default");
+        let cgroups = cfg
+            .cgroup
+            .as_ref()
+            .filter(|c| c.enable == Some(true) && needs_cgroup)
+            .map(|c| cgroup::Cgroups::init_for_worker(c, worker_name))
+            .transpose()?
+            .map(Arc::new);
+
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
+        let metrics = metrics::Metrics::new(cfg.metrics.as_ref()).map_err(std::io::Error::other)?;
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
 
@@ -224,11 +266,13 @@ impl Worker {
         let mut jobs_map = HashMap::new();
         let mut mirror_configs = HashMap::new();
         let mut handles = JoinSet::new();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         if let Some(mirrors) = &cfg.mirrors {
             for m_cfg in mirrors {
                 if let Some(name) = &m_cfg.name {
-                    let provider = match Self::create_provider(name, m_cfg, &cfg) {
+                    let provider = match Self::create_provider(name, m_cfg, &cfg, cgroups.as_ref())
+                    {
                         Ok(p) => p,
                         Err(e) => {
                             tracing::error!("Failed to create provider for {}: {}", name, e);
@@ -244,6 +288,7 @@ impl Worker {
                         provider,
                         hooks,
                     );
+                    let actor = actor.with_running(Arc::clone(&running));
                     jobs_map.insert(name.clone(), job);
                     mirror_configs.insert(name.clone(), m_cfg.clone());
                     handles.spawn(actor.run());
@@ -259,6 +304,10 @@ impl Worker {
             manager_tx,
             manager_rx: Mutex::new(Some(manager_rx)),
             semaphore,
+            running,
+            concurrent,
+            cgroups,
+            metrics: Arc::new(metrics),
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
             http_client: None,
@@ -274,7 +323,7 @@ impl Worker {
             Err(e) => tracing::error!("Error initializing HTTP client: {}", e),
         }
 
-        worker
+        Ok(worker)
     }
 
     async fn fetch_job_status(&self) -> Vec<hustsync_internal::msg::MirrorStatus> {
@@ -307,8 +356,9 @@ impl Worker {
         name: &str,
         m_cfg: &hustsync_config_parser::MirrorConfig,
         g_cfg: &WorkerConfig,
+        cg: Option<&Arc<cgroup::Cgroups>>,
     ) -> Result<Box<dyn MirrorProvider>, provider::ProviderError> {
-        provider::build_provider(name, m_cfg, g_cfg)
+        provider::build_provider(name, m_cfg, g_cfg, cg)
     }
 
     /// Assemble the hook chain for one mirror. Order matters — `pre_*`
@@ -391,8 +441,11 @@ impl Worker {
         };
 
         for root in resolve_api_bases(manager_cfg) {
+            if self.exit_token.is_cancelled() {
+                return;
+            }
             let url = format_manager_url(&root, "workers");
-            if !try_register(client, &url, &msg).await {
+            if !try_register(client, &url, &msg, &self.exit_token).await {
                 tracing::warn!("Failed to register to manager after retries: {}", url);
             }
         }
@@ -455,7 +508,6 @@ impl Worker {
                 let url = format_manager_url(&root, &format!("workers/{}/schedules", worker_name));
                 tokio::spawn({
                     let client = client.clone();
-                    let url = url.clone();
                     let msg = sched_msg.clone();
                     async move {
                         let _ = client.post(&url).json(&msg).send().await;
@@ -527,13 +579,20 @@ impl Worker {
 
     /// Bind and spawn the HTTP (or HTTPS) control server, hooked to the exit token.
     /// Returns `false` if the server could not be started (address parse or TLS error).
-    async fn start_http_server(&self, reload_tx: Option<mpsc::Sender<()>>) -> bool {
-        let app_state = Arc::new(server::AppState {
+    fn app_state(&self, reload_tx: Option<mpsc::Sender<()>>) -> Arc<server::AppState> {
+        Arc::new(server::AppState {
             jobs: Arc::clone(&self.jobs),
             schedule_queue: Arc::clone(&self.schedule_queue),
+            semaphore: Arc::clone(&self.semaphore),
+            running: Arc::clone(&self.running),
+            concurrent: self.concurrent,
             reload_tx,
-        });
-        let app = server::make_http_server(app_state);
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+
+    async fn start_http_server(&self, state: Arc<server::AppState>) -> bool {
+        let app = server::make_http_server(state);
         let listen_addr = self
             .cfg
             .server
@@ -769,7 +828,7 @@ impl Worker {
         m_cfg: &hustsync_config_parser::MirrorConfig,
         initial_state: u32,
     ) -> bool {
-        let provider = match Self::create_provider(name, m_cfg, &self.cfg) {
+        let provider = match Self::create_provider(name, m_cfg, &self.cfg, self.cgroups.as_ref()) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!("Failed to create provider for {}: {}", name, e);
@@ -785,6 +844,7 @@ impl Worker {
             provider,
             hooks,
         );
+        let actor = actor.with_running(Arc::clone(&self.running));
 
         if initial_state == crate::job::STATE_DISABLED {
             job.set_state(crate::job::STATE_DISABLED);
@@ -888,11 +948,19 @@ impl Worker {
     pub async fn run_with_reload_trigger(&self, reload_tx: Option<mpsc::Sender<()>>) {
         tracing::info!("Worker started.");
         self.register_worker().await;
+        if self.exit_token.is_cancelled() {
+            return;
+        }
 
-        let initial_statuses = self.fetch_job_status().await;
+        let initial_statuses = tokio::select! {
+            biased;
+            () = self.exit_token.cancelled() => return,
+            statuses = self.fetch_job_status() => statuses,
+        };
         self.bootstrap_queue(initial_statuses).await;
 
-        if !self.start_http_server(reload_tx).await {
+        let state = self.app_state(reload_tx);
+        if !self.start_http_server(Arc::clone(&state)).await {
             return;
         }
 
@@ -1114,7 +1182,7 @@ mod tests {
     #[tokio::test]
     async fn reload_unchanged_mirror_keeps_existing_job() {
         let mirror = command_mirror("archlinux", "true");
-        let worker = Worker::new(worker_with_mirrors(vec![mirror.clone()]));
+        let worker = Worker::new(worker_with_mirrors(vec![mirror.clone()])).unwrap();
         let before_state = {
             let jobs = worker.jobs.read().await;
             Arc::clone(&jobs.get("archlinux").unwrap().state)
@@ -1134,7 +1202,7 @@ mod tests {
     #[tokio::test]
     async fn reload_changed_mirror_rebuilds_existing_job() {
         let mirror = command_mirror("archlinux", "true");
-        let worker = Worker::new(worker_with_mirrors(vec![mirror]));
+        let worker = Worker::new(worker_with_mirrors(vec![mirror])).unwrap();
         let before_state = {
             let jobs = worker.jobs.read().await;
             Arc::clone(&jobs.get("archlinux").unwrap().state)
@@ -1157,7 +1225,7 @@ mod tests {
     async fn register_worker_broadcasts_to_all_manager_bases() {
         let (manager_a, log_a, handle_a) = spawn_recording_manager().await;
         let (manager_b, log_b, handle_b) = spawn_recording_manager().await;
-        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b]));
+        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b])).unwrap();
 
         worker.register_worker().await;
 
@@ -1172,7 +1240,7 @@ mod tests {
     async fn relay_broadcasts_status_and_schedule_to_all_manager_bases() {
         let (manager_a, log_a, handle_a) = spawn_recording_manager().await;
         let (manager_b, log_b, handle_b) = spawn_recording_manager().await;
-        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b]));
+        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b])).unwrap();
 
         let (job, _rx) = make_mirror_job("archlinux");
         worker
