@@ -212,12 +212,10 @@ pub(crate) async fn log_provider_failure(kind: &str, name: &str, msg: &str, log_
     }
 }
 
-/// Send SIGTERM then SIGKILL (after 2 s) to the process group identified by
-/// `pgid`.
+/// Sends SIGTERM to the process group `pgid`, and SIGKILL if it is not gone within 2 s.
 ///
 /// Skips the kill entirely when `raw == 0` (not running) or `raw == u32::MAX`
-/// (spawning sentinel). SIGKILL on an already-exited group yields ESRCH,
-/// which is logged at DEBUG and otherwise ignored.
+/// (spawning sentinel). The leader must be reaped meanwhile, or its zombie keeps the group alive.
 #[cfg(unix)]
 pub(crate) async fn terminate_pgid(pgid: &AtomicU32, name: &str) {
     let raw = pgid.load(Ordering::Acquire);
@@ -227,7 +225,13 @@ pub(crate) async fn terminate_pgid(pgid: &AtomicU32, name: &str) {
     let pid = Pid::from_raw(-(i32::try_from(raw).unwrap_or(i32::MAX)));
     let _ = signal::kill(pid, Signal::SIGTERM);
     tracing::debug!("{}: sent SIGTERM to pgid {}", name, raw);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     if let Err(e) = signal::kill(pid, Signal::SIGKILL) {
         tracing::debug!(
             "{}: SIGKILL pgid {}: {} (likely already exited)",
@@ -465,9 +469,23 @@ async fn stop_and_finish(
     pgid: &AtomicU32,
     common: &CommonProviderConfig,
 ) {
-    common.stop(pgid).await;
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    #[cfg(unix)]
+    {
+        let (_, waited) = tokio::join!(
+            common.stop(pgid),
+            tokio::time::timeout(Duration::from_secs(3), child.wait())
+        );
+        if waited.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        common.stop(pgid).await;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
     pgid.store(0, Ordering::Release);
     if let Err(finish_err) = common.runner.finish(&common.name).await {
         tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
