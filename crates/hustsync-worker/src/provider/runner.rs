@@ -1,7 +1,12 @@
-//! Starts and stops provider commands, on the host or inside a container.
+//! Starts and stops provider commands: on the host, inside a container or in a cgroup.
 
 use std::{
-    collections::BTreeMap, ffi::OsStr, path::PathBuf, sync::atomic::AtomicU32, time::Duration,
+    collections::BTreeMap,
+    ffi::OsStr,
+    io,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU32},
+    time::Duration,
 };
 
 use hustsync_config_parser::{MemBytes, MirrorConfig, WorkerDockerConfig};
@@ -9,6 +14,7 @@ use hustsync_internal::util::expand_tilde;
 use tokio::process::Command;
 
 use super::ProviderError;
+use crate::cgroup::{self, Cgroups};
 
 /// How a provider's command is launched.
 #[derive(Debug, Default)]
@@ -16,6 +22,7 @@ pub enum Runner {
     #[default]
     Direct,
     Docker(Docker),
+    Cgroup(Arc<Cgroups>, Option<MemBytes>),
 }
 
 /// Container settings merged from `[docker]` and the mirror's `docker_*` fields.
@@ -39,18 +46,19 @@ pub struct Job<'a> {
 }
 
 impl Runner {
-    /// Docker when `[docker]` is enabled and the mirror sets `docker_image`, else direct.
+    /// Docker when enabled and the mirror sets `docker_image`, else a cgroup when enabled, else direct.
     pub fn new(
         docker: Option<&WorkerDockerConfig>,
+        cg: Option<&Arc<Cgroups>>,
         m: &MirrorConfig,
         worker_name: Option<&str>,
     ) -> Self {
-        let (Some(d), Some(image)) = (docker, m.docker_image.as_deref()) else {
-            return Self::Direct;
+        let image = m.docker_image.as_deref().filter(|i| !i.is_empty());
+        let (Some(d), Some(image)) = (docker.filter(|d| d.enable == Some(true)), image) else {
+            return cg.map_or(Self::Direct, |cg| {
+                Self::Cgroup(Arc::clone(cg), m.memory_limit)
+            });
         };
-        if d.enable != Some(true) || image.is_empty() {
-            return Self::Direct;
-        }
         let ro = m
             .exclude_file
             .as_deref()
@@ -96,20 +104,23 @@ impl Runner {
         Ok(())
     }
 
-    /// Builds the command running `prog args` for `job`.
-    pub fn command(&self, prog: &str, args: &[String], job: Job<'_>) -> Command {
+    /// Builds the command running `prog args` for `job`, creating its cgroup if any.
+    pub async fn command(&self, prog: &str, args: &[String], job: Job<'_>) -> io::Result<Command> {
         let mut cmd = match self {
-            Self::Direct => Command::new(prog),
             Self::Docker(d) => {
                 let mut cmd = Command::new(resolve_docker_bin());
                 cmd.args(d.args(job)).arg(prog);
                 cmd
             }
+            _ => Command::new(prog),
         };
         cmd.args(args).current_dir(job.dir).envs(job.env);
         #[cfg(unix)]
         cmd.process_group(0);
-        cmd
+        if let Self::Cgroup(cg, mem) = self {
+            cgroup::attach(&mut cmd, &cg.create(job.name, *mem).await?)?;
+        }
+        Ok(cmd)
     }
 
     /// Stops the running job: `docker stop` for containers, then the process group.
@@ -132,37 +143,50 @@ impl Runner {
         super::terminate_pgid(pgid, name).await;
     }
 
-    /// Waits for `--rm` to remove the container so the next run can reuse its name.
-    pub async fn finish(&self, name: &str) -> Result<(), ProviderError> {
-        let Self::Docker(d) = self else {
-            return Ok(());
-        };
-        let cname = d.container_name(name);
-        let filter = exact_name_filter(&cname);
-        let deadline = Duration::from_secs(10);
-        let wait = tokio::time::timeout(deadline, async {
-            loop {
-                match docker_checked(
-                    &["ps", "-a", "--filter", &filter, "--format", "{{.Status}}"],
-                    Duration::from_secs(5),
-                )
-                .await
-                {
-                    Ok(out) if out.stdout.is_empty() => return Ok(()),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("docker ps probe for {cname} failed: {e}"),
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+    /// Cleans up after a run; returns whether the OOM killer fired.
+    pub async fn finish(&self, name: &str) -> Result<bool, ProviderError> {
+        match self {
+            Self::Direct => Ok(false),
+            Self::Docker(d) => {
+                wait_removed(&d.container_name(name)).await?;
+                Ok(false)
             }
-        })
-        .await;
-        match wait {
-            Ok(res) => res,
-            Err(_) => Err(ProviderError::Execution {
-                code: -1,
-                msg: format!("container {cname} not removed within {deadline:?}"),
-            }),
+            Self::Cgroup(cg, _) => cg.finish(name).await.map_err(ProviderError::Io),
         }
+    }
+}
+
+pub fn uses_docker(docker: Option<&WorkerDockerConfig>, m: &MirrorConfig) -> bool {
+    docker.is_some_and(|d| d.enable == Some(true))
+        && m.docker_image.as_deref().is_some_and(|i| !i.is_empty())
+}
+
+/// Waits for `--rm` to remove the container so the next run can reuse its name.
+async fn wait_removed(cname: &str) -> Result<(), ProviderError> {
+    let filter = exact_name_filter(cname);
+    let deadline = Duration::from_secs(10);
+    let wait = tokio::time::timeout(deadline, async {
+        loop {
+            match docker_checked(
+                &["ps", "-a", "--filter", &filter, "--format", "{{.Status}}"],
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(out) if out.stdout.is_empty() => return Ok(()),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("docker ps probe for {cname} failed: {e}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    match wait {
+        Ok(res) => res,
+        Err(_) => Err(ProviderError::Execution {
+            code: -1,
+            msg: format!("container {cname} not removed within {deadline:?}"),
+        }),
     }
 }
 
@@ -352,7 +376,7 @@ mod tests {
             (Some(&on), Some("")),
         ] {
             assert!(matches!(
-                Runner::new(docker, &mirror(image), None),
+                Runner::new(docker, None, &mirror(image), None),
                 Runner::Direct
             ));
         }
@@ -364,7 +388,7 @@ mod tests {
             memory: Some(MemBytes(1 << 30)),
         };
         assert!(matches!(
-            Runner::new(Some(&on), &mirror(Some("img")), Some("w1")),
+            Runner::new(Some(&on), None, &mirror(Some("img")), Some("w1")),
             Runner::Docker(d) if d == want
         ));
     }
