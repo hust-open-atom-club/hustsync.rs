@@ -5,6 +5,7 @@
 - [Contribution guide](../CONTRIBUTING.md): selecting validation, reporting results, and splitting commits.
 - [Agent entry point](../AGENTS.md) and [review workflow](../.agents/REVIEW.md): task-specific reading and the correction cycle.
 - [Repository skills](SKILLS.md): discovery, invocation boundaries, and behavioral validation cases.
+- [User guides](guide/): operational guides and configuration reference.
 - [Configuration examples](example/): check paths, mirror sources, and the runtime environment before use; these are not deployment certification.
 
 ## Technical Scope
