@@ -22,6 +22,7 @@ pub struct Manager {
     pub config: Arc<ManagerConfig>,
     pub adapter: Option<Arc<dyn DbAdapterTrait>>,
     pub http_client: Option<Client>,
+    pub streaks: crate::Streaks,
     pub metrics: Metrics,
 }
 
@@ -32,6 +33,7 @@ impl Manager {
             config: Arc::clone(&config),
             adapter: None,
             http_client: None,
+            streaks: crate::Streaks::new(config.alert.unwrap_or_default().failures),
             metrics: Metrics::new()?,
         };
 
