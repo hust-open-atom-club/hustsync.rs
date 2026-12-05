@@ -12,9 +12,9 @@ HustSync manages and runs mirror synchronization tasks through three main compon
 
 ## Project Status
 
-The Rust implementation currently covers the core manager, worker, and control CLI flows. Worker providers currently include `rsync`, `two-stage-rsync`, and `command`. Jobs can run inside Docker containers or per-job cgroups (v1 and v2) with memory limits. Storage hooks support ZFS dataset checks.
+The Rust implementation currently covers the core manager, worker, and control CLI flows. Worker providers currently include `rsync`, `two-stage-rsync`, and `command`. Jobs can run inside Docker containers or per-job cgroups (v1 and v2) with memory limits. Storage hooks support ZFS dataset checks and atomic Btrfs snapshots.
 
-Some Go-only worker features are not implemented yet, including btrfs snapshot hooks. Guides live in [`docs/guide`](docs/guide/). The upstream version baseline has not yet been established; see [Compatibility](docs/COMPATIBILITY.md) before making compatibility claims.
+Guides live in [`docs/guide`](docs/guide/). The upstream version baseline has not yet been established; see [Compatibility](docs/COMPATIBILITY.md) before making compatibility claims.
 
 ## Architecture & Project Structure
 
