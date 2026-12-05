@@ -301,6 +301,22 @@ fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let failures = gauge(
+        &reg,
+        "hustsync_mirror_failures",
+        "Failed runs in a row since the manager started.",
+    )?;
+    let live: std::collections::HashSet<(&str, &str)> = mirrors
+        .iter()
+        .map(|m| (m.name.as_str(), m.worker.as_str()))
+        .collect();
+    for ((mirror, worker), n) in mgr.streaks.all() {
+        if live.contains(&(mirror.as_str(), worker.as_str())) {
+            failures
+                .with_label_values(&[mirror.as_str(), &worker])
+                .set(n.into());
+        }
+    }
 
     for m in &mirrors {
         let labels = [m.name.as_str(), &m.worker];
