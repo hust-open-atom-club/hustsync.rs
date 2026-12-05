@@ -196,6 +196,26 @@ pub struct Worker {
     pub http_client: Option<Client>,
 }
 
+async fn requeue_if_needed(
+    msg: &JobMessage,
+    jobs_handle: &RwLock<HashMap<String, MirrorJob>>,
+    schedule_queue: &Mutex<ScheduleQueue>,
+) {
+    if !msg.schedule {
+        return;
+    }
+    let jobs = jobs_handle.read().await;
+    if let Some(job) = jobs.get(&msg.name)
+        && !matches!(
+            job.state(),
+            job::STATE_PAUSED | job::STATE_DISABLED | job::STATE_HALTING
+        )
+        && let Some(next) = job.next_run(Utc::now())
+    {
+        schedule_queue.lock().await.add_job(next, job.clone());
+    }
+}
+
 impl Worker {
     /// Builds the worker; fails when `[cgroup]` is enabled but unusable.
     pub fn new(mut cfg: WorkerConfig) -> std::io::Result<Self> {
@@ -451,12 +471,17 @@ impl Worker {
                     }
                     _ => {
                         job.set_state(crate::job::STATE_NONE);
-                        let base = if job.cron.is_some() {
-                            s.last_update.max(Utc::now())
+                        let next = if job.is_daemon {
+                            Some(Utc::now())
                         } else {
-                            s.last_update
+                            let base = if job.cron.is_some() {
+                                s.last_update.max(Utc::now())
+                            } else {
+                                s.last_update
+                            };
+                            job.next_run(base)
                         };
-                        if let Some(next) = job.next_run(base) {
+                        if let Some(next) = next {
                             queue.add_job(next, job.clone());
                         }
                     }
@@ -640,6 +665,7 @@ impl Worker {
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let (Some(client), Some(manager_cfg)) = (&http_client, &cfg.manager) else {
+                    requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
                     continue;
                 };
 
@@ -696,19 +722,7 @@ impl Worker {
                     tracing::error!("Failed to push status for {} to any manager", msg.name);
                 }
 
-                if msg.schedule {
-                    let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name)
-                        && let Some(next) = job.next_run(Utc::now())
-                    {
-                        if !matches!(
-                            job.state(),
-                            job::STATE_PAUSED | job::STATE_DISABLED | job::STATE_HALTING
-                        ) {
-                            schedule_queue.lock().await.add_job(next, job.clone());
-                        }
-                    }
-                }
+                requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
 
                 // Push updated schedule snapshot. Extract jobs first, drop lock before
                 // the network calls to avoid holding the mutex across await points.
@@ -1063,6 +1077,7 @@ mod tests {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: tokio::time::Duration::from_secs(60),
             cron: None,
+            is_daemon: false,
         };
         (job, rx)
     }
