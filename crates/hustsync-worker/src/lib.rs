@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub mod error;
 pub mod hooks;
 pub mod job;
+pub mod metrics;
 pub mod provider;
 pub mod schedule;
 pub mod server;
@@ -185,6 +186,8 @@ pub struct Worker {
     pub manager_tx: mpsc::Sender<JobMessage>,
     pub manager_rx: Mutex<Option<mpsc::Receiver<JobMessage>>>,
     pub semaphore: Arc<Semaphore>,
+    pub running: Arc<std::sync::atomic::AtomicUsize>,
+    concurrent: usize,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
 
@@ -224,6 +227,7 @@ impl Worker {
         let mut jobs_map = HashMap::new();
         let mut mirror_configs = HashMap::new();
         let mut handles = JoinSet::new();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         if let Some(mirrors) = &cfg.mirrors {
             for m_cfg in mirrors {
@@ -244,6 +248,7 @@ impl Worker {
                         provider,
                         hooks,
                     );
+                    let actor = actor.with_running(Arc::clone(&running));
                     jobs_map.insert(name.clone(), job);
                     mirror_configs.insert(name.clone(), m_cfg.clone());
                     handles.spawn(actor.run());
@@ -259,6 +264,8 @@ impl Worker {
             manager_tx,
             manager_rx: Mutex::new(Some(manager_rx)),
             semaphore,
+            running,
+            concurrent,
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
             http_client: None,
@@ -323,7 +330,15 @@ impl Worker {
         // 2. Built-in: rotate and stamp the log file before the provider
         //    runs, so the new path is what the exec hook env and the
         //    provider itself see.
-        chain.push(Arc::new(hooks::LogLimitHook::new()));
+        let keep = m_cfg
+            .log_retention
+            .or_else(|| g_cfg.global.as_ref()?.log_retention)
+            .unwrap_or(hooks::loglimit::RETENTION);
+        let gzip = m_cfg
+            .log_gzip
+            .or_else(|| g_cfg.global.as_ref()?.log_gzip)
+            .unwrap_or_default();
+        chain.push(Arc::new(hooks::LogLimitHook::retaining(keep).gzip(gzip)));
         // 3. User-configured exec_on_{success,failure}. `exec_on_status_extra`
         //    (mirror-level additions to global defaults) is appended after
         //    the base list, matching Go's "append extra to the end".
@@ -455,7 +470,6 @@ impl Worker {
                 let url = format_manager_url(&root, &format!("workers/{}/schedules", worker_name));
                 tokio::spawn({
                     let client = client.clone();
-                    let url = url.clone();
                     let msg = sched_msg.clone();
                     async move {
                         let _ = client.post(&url).json(&msg).send().await;
@@ -531,6 +545,9 @@ impl Worker {
         let app_state = Arc::new(server::AppState {
             jobs: Arc::clone(&self.jobs),
             schedule_queue: Arc::clone(&self.schedule_queue),
+            semaphore: Arc::clone(&self.semaphore),
+            running: Arc::clone(&self.running),
+            concurrent: self.concurrent,
             reload_tx,
         });
         let app = server::make_http_server(app_state);
@@ -597,23 +614,18 @@ impl Worker {
                     continue;
                 };
 
-                // Skip Failed reports for paused/disabled jobs (mirrors Go behaviour).
-                {
-                    let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name) {
-                        let state = job.state();
-                        if msg.status == hustsync_internal::status::SyncStatus::Failed
-                            && (state == crate::job::STATE_PAUSED
-                                || state == crate::job::STATE_DISABLED)
-                        {
-                            tracing::info!(
-                                "Job {} state is {}, skip reporting Failed status",
-                                msg.name,
-                                state
-                            );
-                            continue;
-                        }
-                    }
+                let state = jobs_handle
+                    .read()
+                    .await
+                    .get(&msg.name)
+                    .map(MirrorJob::state);
+                if matches!(state, Some(job::STATE_PAUSED | job::STATE_DISABLED)) {
+                    tracing::info!(
+                        "Job {} is stopped, skip reporting {:?}",
+                        msg.name,
+                        msg.status
+                    );
+                    continue;
                 }
 
                 let smsg = hustsync_internal::msg::MirrorStatus {
@@ -659,7 +671,12 @@ impl Worker {
                     let jobs = jobs_handle.read().await;
                     if let Some(job) = jobs.get(&msg.name) {
                         let next = Utc::now() + job.interval;
-                        schedule_queue.lock().await.add_job(next, job.clone());
+                        if !matches!(
+                            job.state(),
+                            job::STATE_PAUSED | job::STATE_DISABLED | job::STATE_HALTING
+                        ) {
+                            schedule_queue.lock().await.add_job(next, job.clone());
+                        }
                     }
                 }
 
@@ -749,12 +766,15 @@ impl Worker {
         tracing::info!("Worker fully stopped.");
     }
 
-    /// Disable and remove a job by name if it exists.
+    /// Disable and remove a job by name if it exists, awaiting its completion.
     async fn disable_and_remove_job(&self, name: &str) -> Option<u32> {
         let job = self.jobs.write().await.remove(name);
         if let Some(job) = job {
             let prev = job.state();
-            let _ = job.send_ctrl(CtrlAction::Disable).await;
+            let notified = job.disabled.notified();
+            if job.send_ctrl(CtrlAction::Disable).await.is_ok() {
+                notified.await;
+            }
             return Some(prev);
         }
         None
@@ -785,6 +805,7 @@ impl Worker {
             provider,
             hooks,
         );
+        let actor = actor.with_running(Arc::clone(&self.running));
 
         if initial_state == crate::job::STATE_DISABLED {
             job.set_state(crate::job::STATE_DISABLED);
@@ -1295,5 +1316,49 @@ mod tests {
 
         assert_eq!(success, strings(&["mirror-success", "extra-success"]));
         assert_eq!(failure, strings(&["global-failure", "extra-failure"]));
+    }
+
+    #[tokio::test]
+    async fn build_hooks_wires_mirror_over_global_log_retention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let g_cfg = WorkerConfig {
+            global: Some(hustsync_config_parser::WorkerGlobalConfig {
+                log_retention: Some(4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let m_cfg = MirrorConfig {
+            name: Some("m".into()),
+            log_retention: Some(2),
+            ..Default::default()
+        };
+        let chain = Worker::build_hooks(&m_cfg, &g_cfg);
+        let log_dir = tmp.path().join("log");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&log_dir)?;
+        for s in [10u64, 20, 30, 40] {
+            let f = std::fs::File::create(log_dir.join(format!("m_old_{s}.log")))?;
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(s))?;
+        }
+        let mut ctx = crate::hooks::HookCtx {
+            mirror_name: "m".into(),
+            working_dir: work_dir,
+            upstream_url: "rsync://up.test/m/".into(),
+            log_dir: log_dir.clone(),
+            log_file: log_dir.join("m_placeholder.log"),
+            attempt: 1,
+            env: HashMap::new(),
+        };
+        for h in &chain {
+            h.pre_exec(&mut ctx).await?;
+        }
+        let kept = std::fs::read_dir(&log_dir)?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("m_") && n.ends_with(".log"))
+            .count();
+        assert_eq!(kept, 2);
+        Ok(())
     }
 }

@@ -10,15 +10,18 @@
 //! On `post_fail`: rename the current file to `<...>.log.fail` and
 //! re-point the `latest` symlink.
 //!
-//! Retention is hard-coded at 9 kept-before-create + 1 fresh = 10 total
-//! on disk after each rotation pass. Operator-tunable retention and
-//! compressed `.log.gz` rotation are future extensions.
+//! `log_retention` files stay on disk after each rotation: the fresh one
+//! plus `log_retention - 1` older ones. The default of 10 matches Go.
+//! With `log_gzip`, the older ones are kept as `.gz`.
 
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
+use flate2::{Compression, write::GzEncoder};
 use tokio::fs;
 
 use super::{HookCtx, HookError, JobHook};
@@ -27,19 +30,33 @@ use super::{HookCtx, HookError, JobHook};
 /// precision, no seconds; hour and minute joined by `_`, not `-`.
 const TIMESTAMP_FMT: &str = "%Y-%m-%d_%H_%M";
 
-/// Go keeps 9 old files and creates the new one on top, so after
-/// `pre_exec` there are 10 on disk. Matching this fencepost keeps the
-/// Go test suite's `len(files) == 10` assertion happy.
-const RETENTION: usize = 9;
+/// Files per mirror after rotation, as Go keeps 9 old ones plus the new one.
+pub const RETENTION: usize = 10;
 
 const HOOK_NAME: &str = "loglimit";
 const LATEST_LINK: &str = "latest";
 
-pub struct LogLimitHook;
+pub struct LogLimitHook {
+    keep: usize,
+    gzip: bool,
+}
 
 impl LogLimitHook {
     pub fn new() -> Self {
-        Self
+        Self::retaining(RETENTION)
+    }
+
+    /// Keeps `keep` log files per mirror, at least one.
+    pub fn retaining(keep: usize) -> Self {
+        Self {
+            keep: keep.max(1),
+            gzip: false,
+        }
+    }
+
+    /// Compresses the older logs kept by rotation.
+    pub const fn gzip(self, on: bool) -> Self {
+        Self { gzip: on, ..self }
     }
 
     fn latest_symlink(&self, ctx: &HookCtx) -> PathBuf {
@@ -72,7 +89,7 @@ impl LogLimitHook {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if !name.starts_with(&prefix) || !name.contains(".log") {
+            if !is_mirror_log(&prefix, &name) {
                 continue;
             }
             if name == LATEST_LINK {
@@ -90,8 +107,24 @@ impl LogLimitHook {
     }
 
     async fn rotate(&self, ctx: &HookCtx) -> Result<(), HookError> {
-        let files = self.mirror_logs(ctx).await?;
-        for (path, _) in files.into_iter().skip(RETENTION) {
+        let mut files = self.mirror_logs(ctx).await?;
+        let stale = files.split_off((self.keep - 1).min(files.len()));
+        if self.gzip {
+            for (path, _) in files {
+                if path.extension().is_some_and(|e| e == "gz") {
+                    continue;
+                }
+                let p = path.clone();
+                if let Err(e) = tokio::task::spawn_blocking(move || compress(&p))
+                    .await
+                    .map_err(io::Error::other)
+                    .flatten()
+                {
+                    tracing::warn!("{HOOK_NAME}: gzip {}: {e}", path.display());
+                }
+            }
+        }
+        for (path, _) in stale {
             if let Err(e) = fs::remove_file(&path).await {
                 // Don't fail the sync on a rotation glitch; logged and
                 // continue so the fresh log file still gets created.
@@ -129,6 +162,88 @@ impl LogLimitHook {
     pub fn format_name(mirror: &str, when: DateTime<Local>) -> String {
         format!("{}_{}.log", mirror, when.format(TIMESTAMP_FMT))
     }
+}
+
+fn is_timestamp_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 16
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'_'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b'_'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b'.'
+}
+
+fn is_mirror_log(prefix: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    if !name.contains(".log") {
+        return false;
+    }
+    if is_timestamp_prefix(rest) {
+        return true;
+    }
+    // Reject `<other>_YYYY-MM-DD_HH_MM.log*` belonging to another mirror sharing a prefix.
+    !rest
+        .match_indices('_')
+        .any(|(idx, _)| is_timestamp_prefix(&rest[idx + 1..]))
+}
+
+/// Replaces `path` with a collision-free `<path>.gz`, keeping its mtime so rotation order holds.
+fn compress(path: &Path) -> io::Result<()> {
+    let src = File::open(path)?;
+    let mtime = src.metadata()?.modified()?;
+    let (dest, file) = open_unique_gz(path)?;
+    let tmp = temp_gz_path(&dest);
+    let write_res = (|| -> io::Result<()> {
+        let tmp_file = File::options().write(true).create_new(true).open(&tmp)?;
+        let mut enc = GzEncoder::new(tmp_file, Compression::default());
+        io::copy(&mut io::BufReader::new(src), &mut enc)?;
+        enc.finish()?.set_modified(mtime)?;
+        std::fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
+    }
+    std::fs::remove_file(path)
+}
+
+fn open_unique_gz(path: &Path) -> io::Result<(PathBuf, File)> {
+    let base = path.as_os_str().to_string_lossy();
+    let first = PathBuf::from(format!("{base}.gz"));
+    match File::options().write(true).create_new(true).open(&first) {
+        Ok(f) => return Ok((first, f)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    for n in 1u32..1000 {
+        let cand = PathBuf::from(format!("{base}.{n}.gz"));
+        match File::options().write(true).create_new(true).open(&cand) {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many colliding log archives",
+    ))
+}
+
+fn temp_gz_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_owned();
+    os.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(os)
 }
 
 impl Default for LogLimitHook {
