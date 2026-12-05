@@ -1,7 +1,10 @@
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -11,11 +14,11 @@ use tokio_util::sync::CancellationToken;
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
 
 use hustsync_config_parser::{MirrorConfig, WorkerConfig};
 use hustsync_internal::util::{expand_tilde, format_path};
+
+use crate::cgroup::Cgroups;
 
 use self::cmd_provider::{CmdProvider, CmdProviderConfig};
 use self::rsync_provider::{RsyncProvider, RsyncProviderConfig};
@@ -23,7 +26,12 @@ use self::two_stage_rsync_provider::{TwoStageRsyncProvider, TwoStageRsyncProvide
 
 pub mod cmd_provider;
 pub mod rsync_provider;
+pub mod runner;
+pub mod tool;
 pub mod two_stage_rsync_provider;
+
+pub use runner::{Docker, Job, Runner};
+pub use tool::Tool;
 
 /// Base rsync arguments shared by both the standard rsync provider (full
 /// sync) and the two-stage provider's stage-2 pass.
@@ -79,6 +87,128 @@ pub struct CommonProviderConfig {
     /// Rsync-specific codes are only included for rsync/two-stage-rsync
     /// providers.
     pub success_exit_codes: Vec<i32>,
+    pub runner: Runner,
+}
+
+impl CommonProviderConfig {
+    /// Describes one run writing to `log_file` with `env`.
+    pub(crate) fn job<'a>(
+        &'a self,
+        log_file: &'a str,
+        env: &'a BTreeMap<String, String>,
+    ) -> Job<'a> {
+        Job {
+            name: &self.name,
+            dir: &self.working_dir,
+            log_dir: &self.log_dir,
+            log_file,
+            env,
+        }
+    }
+
+    /// Spawns `cmd` and hands the child to the runner, killing it if that fails.
+    pub(crate) async fn spawn(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        #[cfg(windows)]
+        let suspended = matches!(self.runner, Runner::Cgroup(_, _));
+        #[cfg(windows)]
+        if suspended {
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        }
+
+        let mut child = cmd.spawn()?;
+        if let Err(e) = self.runner.adopt(&self.name, &child) {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        #[cfg(windows)]
+        if suspended
+            && let Some(pid) = child.id()
+            && let Err(e) = crate::cgroup::resume_process(pid)
+        {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        Ok(child)
+    }
+
+    /// Stops the running job.
+    pub(crate) async fn stop(&self, pgid: &AtomicU32) {
+        self.runner.stop(&self.name, pgid).await;
+    }
+}
+
+pub(crate) struct ActiveCancelGuard<'a>(&'a std::sync::Mutex<Option<CancellationToken>>);
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+pub(crate) fn arm_cancel<'a>(
+    slot: &'a std::sync::Mutex<Option<CancellationToken>>,
+    parent: &CancellationToken,
+) -> (CancellationToken, ActiveCancelGuard<'a>) {
+    let token = parent.child_token();
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(token.clone());
+    }
+    (token, ActiveCancelGuard(slot))
+}
+
+pub(crate) fn fire_cancel(slot: &std::sync::Mutex<Option<CancellationToken>>) {
+    if let Ok(guard) = slot.lock()
+        && let Some(token) = guard.as_ref()
+    {
+        token.cancel();
+    }
+}
+
+pub(crate) async fn prepare_cancellable(
+    common: &CommonProviderConfig,
+    cancel: &CancellationToken,
+) -> Result<(), ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::Terminated),
+        res = common.runner.prepare(&common.name) => {
+            res?;
+            if cancel.is_cancelled() {
+                let _ = common.runner.finish(&common.name).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) async fn command_cancellable(
+    common: &CommonProviderConfig,
+    prog: &str,
+    args: &[String],
+    job: runner::Job<'_>,
+    cancel: &CancellationToken,
+) -> Result<tokio::process::Command, ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = common.runner.finish(&common.name).await;
+            Err(ProviderError::Terminated)
+        }
+        res = common.runner.command(prog, args, job) => {
+            let cmd = res?;
+            if cancel.is_cancelled() {
+                let _ = common.runner.finish(&common.name).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(cmd)
+        }
+    }
 }
 
 /// Read the last `max_lines` non-empty lines from a log file.
@@ -138,17 +268,6 @@ pub(crate) async fn terminate_pgid(pgid: &AtomicU32, name: &str) {
     }
 }
 
-#[cfg(unix)]
-async fn stop_child(child: &mut tokio::process::Child, pgid: &AtomicU32, name: &str) {
-    terminate_pgid(pgid, name).await;
-    let _ = child.wait().await;
-}
-
-#[cfg(not(unix))]
-async fn stop_child(child: &mut tokio::process::Child, _pgid: &AtomicU32, _name: &str) {
-    let _ = child.kill().await;
-}
-
 const PROVIDER_ENV_SUFFIXES: &[&str] = &[
     "MIRROR_NAME",
     "WORKING_DIR",
@@ -161,7 +280,7 @@ fn sync_env_keys(suffix: &str) -> (String, String) {
     (format!("HUSTSYNC_{suffix}"), format!("TUNASYNC_{suffix}"))
 }
 
-fn set_sync_env_pair(env: &mut HashMap<String, String>, suffix: &str, value: String) {
+fn set_sync_env_pair(env: &mut BTreeMap<String, String>, suffix: &str, value: String) {
     let (canonical, legacy) = sync_env_keys(suffix);
     env.insert(canonical, value.clone());
     env.insert(legacy, value);
@@ -178,7 +297,7 @@ fn known_sync_suffix<'a>(key: &str, suffixes: &'a [&str]) -> Option<&'a str> {
 }
 
 fn apply_env_layer(
-    env: &mut HashMap<String, String>,
+    env: &mut BTreeMap<String, String>,
     layer: &HashMap<String, String>,
     suffixes: &[&str],
 ) {
@@ -205,37 +324,126 @@ fn apply_env_layer(
     }
 }
 
-/// Inject the standard HUSTSYNC_* environment variables into `cmd`, plus
-/// TUNASYNC_* legacy aliases with the same values.
-///
-/// Called after any provider-specific credentials (USER, RSYNC_PASSWORD) have
-/// already been set, so those are not overwritten here. Hook-injected variables
-/// from `ctx_env` are layered on top so they win over the config defaults.
-/// Within a HUSTSYNC_/TUNASYNC_ pair, HUSTSYNC_* is canonical and wins when
-/// both prefixes are present with different values.
-pub(crate) fn inject_provider_env(
-    cmd: &mut tokio::process::Command,
+/// Environment of a sync process: `HUSTSYNC_*` with `TUNASYNC_*` aliases, then config and hook layers.
+pub(crate) fn provider_env(
     common: &CommonProviderConfig,
-    effective_log_file: &str,
+    log_file: &str,
     ctx_env: &HashMap<String, String>,
-) {
-    let mut env = HashMap::new();
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
     for (suffix, value) in [
-        ("MIRROR_NAME", common.name.clone()),
-        ("WORKING_DIR", common.working_dir.clone()),
-        ("UPSTREAM_URL", common.upstream_url.clone()),
-        ("LOG_DIR", common.log_dir.clone()),
-        ("LOG_FILE", effective_log_file.to_string()),
+        ("MIRROR_NAME", common.name.as_str()),
+        ("WORKING_DIR", &common.working_dir),
+        ("UPSTREAM_URL", &common.upstream_url),
+        ("LOG_DIR", &common.log_dir),
+        ("LOG_FILE", log_file),
     ] {
-        set_sync_env_pair(&mut env, suffix, value);
+        set_sync_env_pair(&mut env, suffix, value.to_owned());
     }
-
     apply_env_layer(&mut env, &common.env, PROVIDER_ENV_SUFFIXES);
     apply_env_layer(&mut env, ctx_env, PROVIDER_ENV_SUFFIXES);
+    env
+}
 
-    for (key, value) in env {
-        cmd.env(key, value);
+/// Provider environment on top of rsync's `USER` and `RSYNC_PASSWORD`.
+pub(crate) fn rsync_env(
+    common: &CommonProviderConfig,
+    user: Option<&String>,
+    password: Option<&String>,
+    log_file: &str,
+    ctx_env: &HashMap<String, String>,
+) -> BTreeMap<String, String> {
+    [("USER", user), ("RSYNC_PASSWORD", password)]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.to_owned(), v?.clone())))
+        .chain(provider_env(common, log_file, ctx_env))
+        .collect()
+}
+
+/// A local path as rsync takes it; on Windows `C:\x` would read as host `C`.
+pub(crate) fn rsync_path(command: &str, p: &str) -> String {
+    if cfg!(windows) {
+        cygpath_with_prefix(&cygdrive_prefix(command), p)
+    } else {
+        p.to_owned()
     }
+}
+
+/// Rewrite `C:\x` to `<prefix>/c/x` and `\\host\share` to `//host/share`.
+fn cygpath_with_prefix(prefix: &str, p: &str) -> String {
+    match p.as_bytes() {
+        [d, b':', rest @ ..]
+            if d.is_ascii_alphabetic() && matches!(rest, [] | [b'/' | b'\\', ..]) =>
+        {
+            format!(
+                "{}/{}{}",
+                prefix.trim_end_matches('/'),
+                char::from(d.to_ascii_lowercase()),
+                p[2..].replace('\\', "/")
+            )
+        }
+        [b'\\', b'\\', ..] => p.replace('\\', "/"),
+        _ => p.to_owned(),
+    }
+}
+
+fn parse_fstab_cygdrive(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if let (Some(_), Some(mount), Some("cygdrive")) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            return Some(mount.trim_end_matches('/').to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_command_dir(command: &str) -> Option<std::path::PathBuf> {
+    if command.contains('/') || command.contains('\\') {
+        return Path::new(command)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    let paths = std::env::var_os("PATH")?;
+    let has_exe = command
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(command).is_file() || (!has_exe && dir.join(format!("{command}.exe")).is_file())
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Resolve the cygdrive mount prefix from `etc/fstab` or the runtime DLL, avoiding `/proc/cygdrive` (which is a symlink).
+fn cygdrive_prefix(command: &str) -> String {
+    if let Some(bin_dir) = resolve_command_dir(command) {
+        for root in [bin_dir.parent(), bin_dir.parent().and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(content) = std::fs::read_to_string(root.join("etc").join("fstab"))
+                && let Some(prefix) = parse_fstab_cygdrive(&content)
+            {
+                return prefix;
+            }
+        }
+        if bin_dir.join("msys-2.0.dll").is_file() {
+            return String::new();
+        }
+        if bin_dir.join("cygwin1.dll").is_file() {
+            return "/cygdrive".to_owned();
+        }
+    }
+    "/cygdrive".to_owned()
 }
 
 /// Resolve the effective log file path for a sync run.
@@ -288,17 +496,13 @@ pub(crate) async fn store_rsync_data_size(data_size: &Mutex<Option<String>>, log
 /// provider can still implement `run()`, `terminate()`, and `data_size()`
 /// manually.
 macro_rules! impl_provider_getters {
-    ($ty:ty, $variant:expr) => {
+    (@common) => {
         fn name(&self) -> &str {
             &self.config.common.name
         }
 
         fn upstream(&self) -> &str {
             &self.config.common.upstream_url
-        }
-
-        fn provider_type(&self) -> $crate::provider::ProviderType {
-            $variant
         }
 
         fn interval(&self) -> ::std::time::Duration {
@@ -329,61 +533,96 @@ macro_rules! impl_provider_getters {
             self.config.common.is_master
         }
     };
+    ($ty:ty, field $f:ident) => {
+        fn provider_type(&self) -> $crate::provider::ProviderType {
+            self.$f
+        }
+
+        $crate::provider::impl_provider_getters!(@common);
+    };
+    ($ty:ty, $variant:expr) => {
+        fn provider_type(&self) -> $crate::provider::ProviderType {
+            $variant
+        }
+
+        $crate::provider::impl_provider_getters!(@common);
+    };
 }
 
 pub(crate) use impl_provider_getters;
 
-/// Await a spawned child process, honoring both timeout and cancellation.
-///
-/// Returns `Ok(ExitStatus)` on normal exit, or `Err(ProviderError)` for
-/// cancellation, timeout, or I/O error. On cancel/timeout the child is
-/// stopped via `stop_child` and reaped.
-///
-/// Pass `Duration::ZERO` for `timeout_dur` to disable timeout (cancellation
-/// still applies). Providers that manage timeout at an outer layer (e.g.
-/// two-stage wrapping both stages in one budget) should pass `ZERO` here.
-#[allow(clippy::cognitive_complexity)]
-pub(crate) async fn run_child_with_cancellation(
-    child: &mut tokio::process::Child,
-    timeout_dur: Duration,
+pub(crate) struct PgidGuard<'a>(pub &'a AtomicU32);
+
+impl Drop for PgidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Checks cancellation before spawning and cleans up runner resources if spawn or cancel fails.
+pub(crate) async fn spawn_checked(
+    cmd: &mut tokio::process::Command,
     cancel: &CancellationToken,
-    pgid: &AtomicU32,
-    name: &str,
-) -> Result<std::process::ExitStatus, ProviderError> {
-    if timeout_dur == Duration::ZERO {
-        tokio::select! {
-            wait_res = child.wait() => {
-                wait_res.map_err(ProviderError::Io)
-            }
-            _ = cancel.cancelled() => {
-                tracing::warn!("Provider {} cancelled", name);
-                stop_child(child, pgid, name).await;
-                Err(ProviderError::Terminated)
-            }
-        }
-    } else {
-        match tokio::time::timeout(timeout_dur, async {
-            tokio::select! {
-                wait_res = child.wait() => wait_res.map(Some),
-                _ = cancel.cancelled() => Ok(None),
-            }
-        })
-        .await
-        {
-            Ok(Ok(Some(status))) => Ok(status),
-            Ok(Ok(None)) => {
-                tracing::warn!("Provider {} cancelled", name);
-                stop_child(child, pgid, name).await;
-                Err(ProviderError::Terminated)
-            }
-            Ok(Err(e)) => Err(ProviderError::Io(e)),
-            Err(_elapsed) => {
-                tracing::warn!("Timeout occurred for {}", name);
-                stop_child(child, pgid, name).await;
-                Err(ProviderError::Timeout(timeout_dur))
-            }
+    common: &CommonProviderConfig,
+) -> Result<tokio::process::Child, ProviderError> {
+    if cancel.is_cancelled() {
+        let _ = common.runner.finish(&common.name).await;
+        return Err(ProviderError::Terminated);
+    }
+    match common.spawn(cmd).await {
+        Ok(child) => Ok(child),
+        Err(err) => {
+            let _ = common.runner.finish(&common.name).await;
+            Err(ProviderError::Io(err))
         }
     }
+}
+
+async fn sleep_or_pending(timeout: Duration) {
+    if timeout.is_zero() {
+        std::future::pending().await
+    } else {
+        tokio::time::sleep(timeout).await
+    }
+}
+
+async fn stop_and_finish(
+    child: &mut tokio::process::Child,
+    pgid: &AtomicU32,
+    common: &CommonProviderConfig,
+) {
+    common.stop(pgid).await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    pgid.store(0, Ordering::Release);
+    if let Err(finish_err) = common.runner.finish(&common.name).await {
+        tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
+    }
+}
+
+/// Waits for `child`, stopping it on cancel or timeout; `Duration::ZERO` disables the timeout.
+pub(crate) async fn run_child_with_cancellation(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    pgid: &AtomicU32,
+    common: &CommonProviderConfig,
+) -> Result<std::process::ExitStatus, ProviderError> {
+    let err = tokio::select! {
+        res = child.wait() => {
+            pgid.store(0, Ordering::Release);
+            let oom = common.runner.finish(&common.name).await?;
+            return match res {
+                Ok(_) if oom => Err(ProviderError::OutOfMemory),
+                res => res.map_err(ProviderError::Io),
+            };
+        }
+        () = cancel.cancelled() => ProviderError::Terminated,
+        () = sleep_or_pending(timeout) => ProviderError::Timeout(timeout),
+    };
+    tracing::warn!("{}: {err}", common.name);
+    stop_and_finish(child, pgid, common).await;
+    Err(err)
 }
 
 /// Execution context passed into every `run()` call.
@@ -421,6 +660,8 @@ pub enum ProviderError {
     AlreadyRunning,
     #[error("terminated by operator")]
     Terminated,
+    #[error("killed by the OOM killer, memory_limit exceeded")]
+    OutOfMemory,
     #[error("config: {0}")]
     Config(String),
 }
@@ -430,6 +671,7 @@ pub enum ProviderType {
     Command,
     Rsync,
     TwoStageRsync,
+    Fpsync,
 }
 
 #[async_trait]
@@ -489,6 +731,7 @@ pub fn build_provider(
     name: &str,
     m_cfg: &MirrorConfig,
     g_cfg: &WorkerConfig,
+    cg: Option<&Arc<Cgroups>>,
 ) -> Result<Box<dyn MirrorProvider>, ProviderError> {
     let global = g_cfg.global.as_ref();
 
@@ -581,6 +824,13 @@ pub fn build_provider(
         codes
     };
 
+    let runner = Runner::new(
+        g_cfg.docker.as_ref(),
+        cg,
+        m_cfg,
+        g_cfg.global.as_ref().and_then(|g| g.name.as_deref()),
+    );
+
     let common = CommonProviderConfig {
         name: name.to_string(),
         upstream_url: m_cfg.upstream.clone().unwrap_or_default(),
@@ -593,6 +843,7 @@ pub fn build_provider(
         env: m_cfg.env.clone().unwrap_or_default(),
         is_master,
         success_exit_codes,
+        runner,
     };
 
     match p_type {
@@ -644,8 +895,65 @@ pub fn build_provider(
             };
             Ok(Box::new(TwoStageRsyncProvider::new(cfg)?))
         }
+        "fpsync" => {
+            let bin = m_cfg.command.as_deref().unwrap_or(p_type);
+            let tool = Tool::Fpsync;
+            let argv = tool.argv(
+                bin,
+                m_cfg.fpsync_options.as_deref().unwrap_or_default(),
+                &common.upstream_url,
+                &common.working_dir,
+            );
+            let cfg = CmdProviderConfig {
+                command: argv.join(" "),
+                fail_on_match: m_cfg.fail_on_match.clone(),
+                size_pattern: m_cfg.size_pattern.clone(),
+                common,
+            };
+            Ok(Box::new(CmdProvider::with_argv(cfg, tool.into(), argv)?))
+        }
         _ => Err(ProviderError::Config(format!(
             "unknown provider type `{p_type}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cygpath_with_prefix, parse_fstab_cygdrive};
+
+    #[test]
+    fn cygpath_rewrites_windows_paths() {
+        for (from, to) in [
+            (r"C:\mirrors\debian", "/c/mirrors/debian"),
+            ("e:/srv/", "/e/srv/"),
+            ("D:", "/d"),
+            (r"\\nas\pub\x", "//nas/pub/x"),
+            ("rsync://host/m/", "rsync://host/m/"),
+            ("a::m/", "a::m/"),
+            ("/srv/x", "/srv/x"),
+        ] {
+            assert_eq!(cygpath_with_prefix("", from), to, "{from}");
+        }
+        assert_eq!(
+            cygpath_with_prefix("/cygdrive", r"C:\mirrors\debian"),
+            "/cygdrive/c/mirrors/debian"
+        );
+    }
+
+    #[test]
+    fn parse_fstab_cygdrive_extracts_mount_prefix() {
+        assert_eq!(
+            parse_fstab_cygdrive("# comment\nnone / cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("none /cygdrive cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some("/cygdrive".to_owned())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("# only comments\n\nC:/ /mnt ntfs binary 0 0\n"),
+            None
+        );
     }
 }
