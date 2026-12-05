@@ -67,6 +67,14 @@ impl Streaks {
             .map(|(k, r)| (k.clone(), r.failures))
             .collect()
     }
+
+    /// Drops streaks for mirrors no longer in storage.
+    pub fn retain_keys(&self, live: &std::collections::HashSet<(&str, &str)>) {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(mirror, worker), _| live.contains(&(mirror.as_str(), worker.as_str())));
+    }
 }
 
 /// Failures before and after `status` for the mirror at `key`.
