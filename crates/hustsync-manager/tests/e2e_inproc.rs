@@ -106,7 +106,15 @@ fn worker_config(
         mirrors: Some(vec![MirrorConfig {
             name: Some(mirror_name.into()),
             provider: Some("command".into()),
-            command: Some("/bin/echo".into()),
+            // Windows has no /bin/echo; cmd's echo succeeds the same way.
+            command: Some(
+                if cfg!(windows) {
+                    "cmd /c echo ok"
+                } else {
+                    "/bin/echo"
+                }
+                .into(),
+            ),
             upstream: Some("unused://for-cmd-provider/".into()),
             retry: None,
             exec_on_status: None,
