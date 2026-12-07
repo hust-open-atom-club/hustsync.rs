@@ -1,3 +1,4 @@
+#![cfg(unix)]
 // Contract tests for the cmd provider (env, fail_on_match, size, terminate).
 //
 // All six contract points are exercised against real process forks so that

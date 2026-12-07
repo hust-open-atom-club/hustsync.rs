@@ -1,3 +1,4 @@
+#![cfg(unix)]
 // Contract tests for RsyncProvider argv, log parsing, and lifecycle;
 // verified against Go `worker/rsync_provider.go`.
 //
