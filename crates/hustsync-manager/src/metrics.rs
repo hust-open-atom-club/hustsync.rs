@@ -1,10 +1,13 @@
 //! Prometheus metrics: sync counters kept in memory, gauges rebuilt from the database per scrape.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,6 +24,7 @@ use prometheus::{
     GaugeVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TEXT_FORMAT, TextEncoder,
     core::Collector,
 };
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::Manager;
@@ -29,11 +33,23 @@ type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const MIRROR: [&str; 2] = ["mirror", "worker"];
 
+/// Upper bound on `(mirror, worker)` label pairs tracked by the counters: an
+/// unauthenticated client could otherwise grow the series without limit.
+const MAX_SERIES: usize = 4096;
+/// Workers probed in flight per scrape; the rest wait for a permit.
+const PROBE_CONCURRENCY: usize = 8;
+/// Resolved addresses tried per worker before giving up.
+const MAX_PROBE_ADDRS: usize = 4;
+/// Overall budget per worker probe; a scrape stays well inside the router's 10 s request timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Counters and last completed durations that live as long as the manager.
 pub struct Metrics {
     reg: Registry,
     syncs: IntCounterVec,
     last_durations: Mutex<HashMap<(String, String), f64>>,
+    known: Mutex<HashSet<(String, String)>>,
+    series_cap_warned: AtomicBool,
 }
 
 impl Metrics {
@@ -50,21 +66,40 @@ impl Metrics {
             reg,
             syncs,
             last_durations: Mutex::new(HashMap::new()),
+            known: Mutex::new(HashSet::new()),
+            series_cap_warned: AtomicBool::new(false),
         })
     }
 
     /// Counts a finished sync attempt using canonical path identifiers.
     pub fn record(&self, worker: &str, mirror: &str, s: &MirrorStatus) {
-        if matches!(s.status, SyncStatus::Success | SyncStatus::Failed) {
-            self.syncs
-                .with_label_values(&[mirror, worker, s.status.as_str()])
-                .inc();
-            if s.last_started.timestamp() > 0
-                && let Ok(d) = (s.last_ended - s.last_started).to_std()
-                && let Ok(mut guard) = self.last_durations.lock()
-            {
-                guard.insert((mirror.to_owned(), worker.to_owned()), d.as_secs_f64());
+        if !matches!(s.status, SyncStatus::Success | SyncStatus::Failed) {
+            return;
+        }
+        let key = (mirror.to_owned(), worker.to_owned());
+        if let Ok(mut known) = self.known.lock()
+            && !known.contains(&key)
+        {
+            if known.len() >= MAX_SERIES {
+                drop(known);
+                if !self.series_cap_warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "metrics: reached the {MAX_SERIES} series cap for `hustsync_syncs_total`; \
+                         new mirror/worker pairs are not counted until the manager restarts"
+                    );
+                }
+                return;
             }
+            known.insert(key);
+        }
+        self.syncs
+            .with_label_values(&[mirror, worker, s.status.as_str()])
+            .inc();
+        if s.last_started.timestamp() > 0
+            && let Ok(d) = (s.last_ended - s.last_started).to_std()
+            && let Ok(mut guard) = self.last_durations.lock()
+        {
+            guard.insert((mirror.to_owned(), worker.to_owned()), d.as_secs_f64());
         }
     }
 }
@@ -107,6 +142,17 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
             &["mirror", "worker", "status"],
         )?,
     )?;
+    let mirror_state = add(
+        &reg,
+        IntGaugeVec::new(
+            Opts::new(
+                "hustsync_mirror_state",
+                "Current status per mirror as the `SyncStatus` index: none=0 failed=1 success=2 \
+                 syncing=3 pre-syncing=4 paused=5 disabled=6.",
+            ),
+            &MIRROR,
+        )?,
+    )?;
 
     let took = add(
         &reg,
@@ -140,6 +186,12 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         mirror_status
             .with_label_values(&[m.name.as_str(), &m.worker, m.status.as_str()])
             .set(1);
+        mirror_state.with_label_values(&labels).set(i64::try_from(
+            SyncStatus::ALL
+                .iter()
+                .position(|s| *s == m.status)
+                .unwrap_or_default(),
+        )?);
         let dur = cached_durations
             .get(&(m.name.clone(), m.worker.clone()))
             .copied()
@@ -232,12 +284,15 @@ async fn resolve_worker_target(
     raw: &str,
     mgr_addr: &str,
     mgr_port: u16,
-) -> Option<(reqwest::Url, String, SocketAddr)> {
+) -> Option<(reqwest::Url, String, Vec<SocketAddr>)> {
     let (url, host, port) = parse_safe_worker_url(raw)?;
     let bare = host.trim_matches(['[', ']']);
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return is_allowed_worker_ip(ip, port, mgr_addr, mgr_port)
-            .then(|| (url, host, SocketAddr::new(ip, port)));
+        return is_allowed_worker_ip(ip, port, mgr_addr, mgr_port).then_some((
+            url,
+            host,
+            vec![SocketAddr::new(ip, port)],
+        ));
     }
     if port == mgr_port && bare.eq_ignore_ascii_case("localhost") {
         return None;
@@ -250,11 +305,17 @@ async fn resolve_worker_target(
     .ok()?
     .ok()?
     .collect();
-    let first = *addrs.first()?;
-    addrs
-        .iter()
-        .all(|a| is_allowed_worker_ip(a.ip(), port, mgr_addr, mgr_port))
-        .then_some((url, host, first))
+    if addrs.is_empty()
+        || addrs
+            .iter()
+            .any(|a| !is_allowed_worker_ip(a.ip(), port, mgr_addr, mgr_port))
+    {
+        return None;
+    }
+    // Every resolved address is returned: `localhost` often resolves to ::1
+    // first, while a default worker binds 127.0.0.1 only, so pinning the first
+    // address would report a healthy worker as down.
+    Some((url, host, addrs))
 }
 
 fn load_ca_cert(ca_cert: &str) -> Option<reqwest::Certificate> {
@@ -274,32 +335,56 @@ async fn probe(mgr: &Manager, workers: &[WorkerStatus]) -> Vec<(String, bool)> {
     let ca_cert = load_ca_cert(&mgr.config.files.ca_cert);
     let mgr_addr = mgr.config.server.addr.clone();
     let mgr_port = mgr.config.server.port;
+    let permits = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
     let mut set = JoinSet::new();
     for w in workers {
         let id = w.id.clone();
         let raw_url = w.url.clone();
         let mgr_addr = mgr_addr.clone();
         let ca_cert = ca_cert.clone();
+        let permits = Arc::clone(&permits);
         set.spawn(async move {
-            let Some((url, host, addr)) =
+            let Ok(_permit) = permits.acquire().await else {
+                return (id, false);
+            };
+            let Some((url, host, addrs)) =
                 resolve_worker_target(&raw_url, &mgr_addr, mgr_port).await
             else {
                 return (id, false);
             };
-            let mut builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .resolve(&host, addr);
-            if let Some(cert) = ca_cert {
-                builder = builder.add_root_certificate(cert);
+            let answers = answers(url, &host, addrs, ca_cert.as_ref());
+            match tokio::time::timeout(PROBE_TIMEOUT, answers).await {
+                Ok(ok) => (id, ok),
+                Err(_) => (id, false),
             }
-            let Ok(client) = builder.build() else {
-                return (id, false);
-            };
-            (id, client.get(url).send().await.is_ok())
         });
     }
     set.join_all().await
+}
+
+/// Tries the resolved addresses in order; any HTTP response counts as online.
+async fn answers(
+    url: reqwest::Url,
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    ca_cert: Option<&reqwest::Certificate>,
+) -> bool {
+    for addr in addrs.into_iter().take(MAX_PROBE_ADDRS) {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .resolve(host, addr);
+        if let Some(cert) = ca_cert {
+            builder = builder.tls_certs_merge([cert.clone()]);
+        }
+        let Ok(client) = builder.build() else {
+            continue;
+        };
+        if client.get(url.clone()).send().await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 fn add<C: Collector + Clone + 'static>(reg: &Registry, c: C) -> prometheus::Result<C> {

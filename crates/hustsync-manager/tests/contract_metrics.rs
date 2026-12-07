@@ -87,6 +87,8 @@ async fn metrics_cover_syncs_mirrors_and_workers() -> Res {
         r#"hustsync_mirrors{status="syncing"} 0"#,
         r#"hustsync_mirror_status{mirror="m1",status="success",worker="w1"} 1"#,
         r#"hustsync_mirror_status{mirror="m2",status="failed",worker="w1"} 1"#,
+        r#"hustsync_mirror_state{mirror="m1",worker="w1"} 2"#,
+        r#"hustsync_mirror_state{mirror="m2",worker="w1"} 1"#,
         "hustsync_workers 2",
         "hustsync_workers_online 1",
         r#"hustsync_worker_up{worker="w1"} 1"#,
