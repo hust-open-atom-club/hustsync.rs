@@ -29,13 +29,15 @@ async fn tls_get_ping_matches_http_contract() {
     let (addr, server_handle, cert_der) = contract::spawn_manager_tls().await;
 
     // Build a reqwest client that trusts the self-signed cert.
-    // `add_root_certificate` keeps hostname verification active so the test
-    // also exercises that the cert's SAN covers 127.0.0.1. The self-signed
-    // cert is not trusted by any OS trust store, so the connection would fail
-    // without this explicit trust anchor.
+    // `tls_certs_only` pins verification to rustls' built-in webpki verifier
+    // with only this root, so every platform runs the same code path and the
+    // test also exercises hostname/IP-SAN verification against the cert's SAN
+    // for 127.0.0.1. `add_root_certificate` instead feeds the certificate into
+    // the per-OS verifier chain, and on Windows CryptoAPI rejects this
+    // ring-generated ECDSA chain with TRUST_E_CERT_SIGNATURE (0x800B0104).
     let root_cert = reqwest::Certificate::from_der(&cert_der).expect("reqwest: parse DER cert");
     let client = reqwest::Client::builder()
-        .add_root_certificate(root_cert)
+        .tls_certs_only([root_cert])
         .build()
         .expect("reqwest: build TLS client");
 
