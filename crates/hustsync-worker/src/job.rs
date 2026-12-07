@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, Utc};
 use hustsync_internal::status::SyncStatus;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 
@@ -90,10 +90,37 @@ pub struct JobActor {
     pub semaphore: Arc<tokio::sync::Semaphore>,
     pub provider: Arc<dyn MirrorProvider>,
     pub hooks: Arc<Vec<Arc<dyn crate::hooks::JobHook>>>,
+    pub running: Arc<AtomicUsize>,
+}
+
+struct RunningGuard(Arc<AtomicUsize>);
+
+impl RunningGuard {
+    fn new(running: Arc<AtomicUsize>) -> Self {
+        running.fetch_add(1, Ordering::Relaxed);
+        Self(running)
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct RunningJob {
     done: tokio::task::JoinHandle<Result<(), ProviderError>>,
+}
+
+struct SyncRunCtx {
+    name: Box<str>,
+    provider: Arc<dyn MirrorProvider>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    manager_tx: mpsc::Sender<JobMessage>,
+    state: Arc<AtomicU32>,
+    hooks: Arc<Vec<Arc<dyn crate::hooks::JobHook>>>,
+    running: Arc<AtomicUsize>,
+    force: bool,
 }
 
 impl JobActor {
@@ -129,9 +156,15 @@ impl JobActor {
             semaphore,
             provider: Arc::from(provider),
             hooks: Arc::new(hooks),
+            running: Arc::new(AtomicUsize::new(0)),
         };
 
         (job, actor)
+    }
+
+    pub fn with_running(mut self, running: Arc<AtomicUsize>) -> Self {
+        self.running = running;
+        self
     }
 
     fn make_hook_ctx(
@@ -235,15 +268,17 @@ impl JobActor {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    async fn run_sync_loop(
-        name: Box<str>,
-        provider: Arc<dyn MirrorProvider>,
-        semaphore: Arc<tokio::sync::Semaphore>,
-        manager_tx: mpsc::Sender<JobMessage>,
-        state: Arc<AtomicU32>,
-        hooks: Arc<Vec<Arc<dyn crate::hooks::JobHook>>>,
-        force: bool,
-    ) -> Result<(), ProviderError> {
+    async fn run_sync_loop(run: SyncRunCtx) -> Result<(), ProviderError> {
+        let SyncRunCtx {
+            name,
+            provider,
+            semaphore,
+            manager_tx,
+            state,
+            hooks,
+            running,
+            force,
+        } = run;
         // 1. Acquire semaphore (Concurrency control)
         let _permit = if !force {
             tracing::debug!("Job {} waiting for semaphore...", name);
@@ -260,6 +295,7 @@ impl JobActor {
             tracing::info!("Job {} bypassing semaphore (ForceStart)", name);
             None
         };
+        let _running = RunningGuard::new(running);
 
         let report = |status: SyncStatus, msg: String, schedule: bool| {
             Self::report_status(&manager_tx, &name, status, msg, schedule, &provider)
@@ -362,16 +398,18 @@ impl JobActor {
     }
 
     fn spawn_run(&self, force: bool) -> RunningJob {
-        let name = self.name.clone();
-        let provider = Arc::clone(&self.provider);
-        let semaphore = Arc::clone(&self.semaphore);
-        let manager_tx = self.manager_tx.clone();
-        let state = Arc::clone(&self.state);
-        let hooks = Arc::clone(&self.hooks);
+        let ctx = SyncRunCtx {
+            name: self.name.clone(),
+            provider: Arc::clone(&self.provider),
+            semaphore: Arc::clone(&self.semaphore),
+            manager_tx: self.manager_tx.clone(),
+            state: Arc::clone(&self.state),
+            hooks: Arc::clone(&self.hooks),
+            running: Arc::clone(&self.running),
+            force,
+        };
 
-        let done = tokio::spawn(async move {
-            Self::run_sync_loop(name, provider, semaphore, manager_tx, state, hooks, force).await
-        });
+        let done = tokio::spawn(async move { Self::run_sync_loop(ctx).await });
 
         RunningJob { done }
     }
