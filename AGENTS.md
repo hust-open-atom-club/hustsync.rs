@@ -11,3 +11,5 @@ Determine authorization from the current task: local edits, local commits, pushe
 - Choose review questions from the actual diff. Follow the affected behavior through its callers and consumers using the relevant [technical scope](docs/README.md#technical-scope).
 - Verify the guarantee implied by a name at the point where the effect occurs. For example, trace a stop request through process exit when the caller needs to reuse the resource.
 - Examine changes for avoidable work and complexity. Apply the [finding and publication criteria](.agents/REVIEW.md#reporting-findings) when proposing a simplification.
+- Pin every review verdict to the reviewed head SHA; a later push voids the verdict and the review must be repeated on the new head. Attribute each finding as introduced, amplified, pre-existing on the base, or only visible in combination with other changes.
+- Behavior claims in reviews and PR descriptions must be backed by execution — a test, a command, or a minimal reproduction on a fixed revision — and anything not executed is labeled as unverified.

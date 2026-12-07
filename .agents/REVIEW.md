@@ -38,6 +38,8 @@ When delegation is unavailable, report the checks actually performed and the mis
 
 Give the purpose and scope, assess the approach, then report findings and validation limits. For each finding, identify the location, reachable trigger, impact, supporting evidence and smallest correction. For a finding in prerequisite code, explain how the current feature triggers or amplifies the issue, or identify it as inherited if it occurs independently. Point to the caller or commit that supports that attribution.
 
+Pin each verdict to the exact head SHA reviewed. Any later push to the branch voids the verdict: re-review the new head before reusing its findings or approval. Verify behavior claims by execution — run the failing command, the test, or a minimal reproduction on a fixed revision, and record the observed result. A claim the review cannot execute must be labeled as unverified. Attribute every finding as introduced by this change, amplified by it, pre-existing on the base, or visible only in combination with other changes; the attribution decides who owns the fix.
+
 - Recommend blocking for a concrete defect or a broken commitment. Base severity on reachability and impact.
 - For an evidence gap, state which promise remains unverified and why that matters. The maintainer decides whether further evidence is needed.
 - Local reviews may group safe, optional simplifications. In public reviews, comment when the benefit is concrete, such as removing divergent state, repeated writes or a cleanup path that callers can miss. Omit style preferences. A reachable idle loop that consumes resources is a correctness finding when its impact is established.
