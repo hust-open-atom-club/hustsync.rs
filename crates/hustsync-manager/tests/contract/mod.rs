@@ -78,14 +78,29 @@ pub async fn spawn_manager_tls() -> (SocketAddr, JoinHandle<()>, Vec<u8>) {
     // ------------------------------------------------------------------ cert
     // Generate a self-signed cert valid for 127.0.0.1 and localhost so that
     // reqwest's hostname verification passes when we connect to the server.
-    let certified_key =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-            .expect("rcgen: generate self-signed cert");
+    // The cert doubles as its own trust anchor, so it must be a CA: the
+    // Windows SChannel backend refuses to chain to a non-CA self-signed root
+    // (InvalidCertificate(UnknownIssuer)), while OpenSSL and Security.framework
+    // accept it. `generate_simple_self_signed` issues a non-CA leaf, so the
+    // CA property is set explicitly here.
+    let key_pair = rcgen::KeyPair::generate().expect("rcgen: generate key pair");
+    let mut cert_params =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("rcgen: certificate params");
+    cert_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    cert_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let certified_key = cert_params
+        .self_signed(&key_pair)
+        .expect("rcgen: self-signed cert");
 
-    let cert_pem = certified_key.cert.pem().into_bytes();
-    let key_pem = certified_key.key_pair.serialize_pem().into_bytes();
+    let cert_pem = certified_key.pem().into_bytes();
+    let key_pem = key_pair.serialize_pem().into_bytes();
     // Keep the DER bytes for the reqwest trust anchor; we clone before moving.
-    let cert_der = certified_key.cert.der().to_vec();
+    let cert_der = certified_key.der().to_vec();
 
     // --------------------------------------------------------------- manager
     let dir = TempDir::new().expect("create tempdir for TLS manager");
