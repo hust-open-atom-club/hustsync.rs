@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, io, path::Path, sync::Mutex};
+use std::{fs, fs::OpenOptions, io, path::Path, sync::Mutex};
 
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt, fmt::writer::BoxMakeWriter};
@@ -24,9 +24,18 @@ pub fn init_logger(
     });
 
     let writer = match file {
-        Some(p) => BoxMakeWriter::new(Mutex::new(
-            OpenOptions::new().create(true).append(true).open(p)?,
-        )),
+        Some(p) => {
+            // A service has no shell; create missing directories so a fresh
+            // `--log-file` path works without manual setup.
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            BoxMakeWriter::new(Mutex::new(
+                OpenOptions::new().create(true).append(true).open(p)?,
+            ))
+        }
         None => BoxMakeWriter::new(io::stdout),
     };
 
