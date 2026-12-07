@@ -9,6 +9,8 @@ use std::{
 use thiserror::Error;
 use tracing::warn;
 
+pub use croner::Cron;
+
 /// Typed error returned by every public entry-point in this crate.
 ///
 /// Variants carry enough context for callers to produce actionable
@@ -276,6 +278,7 @@ pub struct MirrorConfig {
     pub rsync_override: Option<Vec<String>>,
     pub rsync_override_only: Option<bool>,
     pub stage1_profile: Option<String>,
+    pub cron: Option<Cron>,
     pub memory_limit: Option<String>,
     pub success_exit_codes: Option<Vec<i32>>,
     pub rsync_success_exit_codes: Option<Vec<i32>>,
@@ -326,6 +329,7 @@ impl Default for MirrorConfig {
             rsync_override: None,
             rsync_override_only: None,
             stage1_profile: None,
+            cron: None,
             memory_limit: None,
             success_exit_codes: None,
             rsync_success_exit_codes: None,
@@ -414,6 +418,7 @@ struct LenientMirrorConfig {
     rsync_override: Option<Vec<String>>,
     rsync_override_only: Option<bool>,
     stage1_profile: Option<String>,
+    cron: Option<Cron>,
     memory_limit: Option<String>,
     success_exit_codes: Option<Vec<i32>>,
     rsync_success_exit_codes: Option<Vec<i32>>,
@@ -451,6 +456,7 @@ impl From<LenientMirrorConfig> for MirrorConfig {
             rsync_override: l.rsync_override,
             rsync_override_only: l.rsync_override_only,
             stage1_profile: l.stage1_profile,
+            cron: l.cron,
             memory_limit: l.memory_limit,
             success_exit_codes: l.success_exit_codes,
             rsync_success_exit_codes: l.rsync_success_exit_codes,
@@ -693,6 +699,7 @@ fn merge_exec_on_status_extra(child: &mut MirrorConfig, parent: &MirrorConfig) {
 /// TOML, so a simple `is_none()` guard would never fire on the child.
 #[allow(clippy::cognitive_complexity)]
 fn merge_from_parent(child: &mut MirrorConfig, parent: &MirrorConfig) {
+    let child_set_interval = child.retry.as_ref().and_then(|r| r.interval).is_some();
     // Merge flattened sub-struct fields individually; see note in the doc
     // comment above for why a simple is_none() guard won't work here.
     merge_retry(child, parent);
@@ -729,6 +736,9 @@ fn merge_from_parent(child: &mut MirrorConfig, parent: &MirrorConfig) {
         success_exit_codes,
         rsync_success_exit_codes,
     );
+    if child.cron.is_none() && !child_set_interval {
+        child.cron = parent.cron.clone();
+    }
 }
 
 /// Expand `pattern` via glob, parse each matched file as a `MirrorFragment`,
@@ -831,6 +841,14 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
             reason: "keep at least one log file".into(),
         });
     }
+    if let Some(cron) = &mirror.cron
+        && let Err(e) = cron.find_next_occurrence(&chrono::Local::now(), false)
+    {
+        return Err(ConfigError::InvalidValue {
+            field: format!("mirrors.{label}.cron"),
+            reason: format!("cron expression has no future occurrence: {e}"),
+        });
+    }
 
     let provider = mirror.provider.as_deref().unwrap_or("rsync");
     let is_rsync_family = matches!(provider, "rsync" | "two-stage-rsync");
@@ -910,4 +928,25 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cron_inherit_tests {
+    use super::*;
+
+    #[test]
+    fn child_inherits_cron_even_when_parent_also_sets_interval() {
+        let parent = MirrorConfig {
+            cron: "0 3 * * *".parse().ok(),
+            retry: Some(RetryStrategy {
+                retry: None,
+                timeout: None,
+                interval: Some(60),
+            }),
+            ..MirrorConfig::default()
+        };
+        let mut child = MirrorConfig::default();
+        merge_from_parent(&mut child, &parent);
+        assert!(child.cron.is_some());
+    }
 }
