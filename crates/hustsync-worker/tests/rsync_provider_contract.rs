@@ -1,3 +1,4 @@
+#![cfg(unix)]
 // Contract tests for RsyncProvider argv, log parsing, and lifecycle;
 // verified against Go `worker/rsync_provider.go`.
 //
@@ -11,7 +12,6 @@
 // timeout and terminate tests drive a real shell stub (`sh -c "sleep 99"`)
 // instead of a live rsync daemon so no network access is needed and the tests
 // are deterministic.
-
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;

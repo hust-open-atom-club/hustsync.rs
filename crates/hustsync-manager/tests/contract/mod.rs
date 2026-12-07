@@ -76,16 +76,42 @@ pub fn spawn_manager() -> (Router, TempDir) {
 /// test environment hermetic and avoids secret-scanner false positives.
 pub async fn spawn_manager_tls() -> (SocketAddr, JoinHandle<()>, Vec<u8>) {
     // ------------------------------------------------------------------ cert
-    // Generate a self-signed cert valid for 127.0.0.1 and localhost so that
-    // reqwest's hostname verification passes when we connect to the server.
-    let certified_key =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-            .expect("rcgen: generate self-signed cert");
+    // Generate a minimal two-certificate PKI in memory: a self-signed CA and
+    // a leaf certificate valid for 127.0.0.1 and localhost. The manager serves
+    // the leaf; the test trusts the CA. A single self-signed cert cannot
+    // satisfy every backend: rustls/webpki rejects a CA cert used as the
+    // server end-entity (CaUsedAsEndEntity) and Windows chain building
+    // rejects a non-CA trust anchor (UnknownIssuer), so the CA/leaf split is
+    // required for the contract test to run on all platforms.
+    let ca_key = rcgen::KeyPair::generate().expect("rcgen: generate CA key pair");
+    let mut ca_params =
+        rcgen::CertificateParams::new(Vec::new()).expect("rcgen: CA certificate params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .expect("rcgen: self-signed CA cert");
 
-    let cert_pem = certified_key.cert.pem().into_bytes();
-    let key_pem = certified_key.key_pair.serialize_pem().into_bytes();
-    // Keep the DER bytes for the reqwest trust anchor; we clone before moving.
-    let cert_der = certified_key.cert.der().to_vec();
+    let leaf_key = rcgen::KeyPair::generate().expect("rcgen: generate leaf key pair");
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("rcgen: leaf certificate params");
+    leaf_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .expect("rcgen: leaf signed by CA");
+
+    let cert_pem = leaf_cert.pem().into_bytes();
+    let key_pem = leaf_key.serialize_pem().into_bytes();
+    // Keep the CA DER bytes for the reqwest trust anchor.
+    let cert_der = ca_cert.der().to_vec();
 
     // --------------------------------------------------------------- manager
     let dir = TempDir::new().expect("create tempdir for TLS manager");

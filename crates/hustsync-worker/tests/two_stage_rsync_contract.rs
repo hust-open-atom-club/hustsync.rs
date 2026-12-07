@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Contract tests for the two-stage rsync provider — stage sequencing + terminate.
 //!
 //! A shell script at `tests/fixtures/bin/fake_rsync.sh` stands in for rsync.

@@ -34,10 +34,64 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, ubuntu-26.04-arm]
+        os: [ubuntu-26.04, ubuntu-26.04-arm, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace
+
+  # Cron scheduling is computed in local time; the same suite must hold under a
+  # half-hour offset (UTC+5:45) and a plain UTC zone.
+  test-tz:
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: [UTC, Asia/Kathmandu]
+    runs-on: ubuntu-26.04
+    env:
+      TZ: ${{ matrix.tz }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p hustsync-worker --lib
+
+  changes:
+    # Not required for the merge queue; gates the compose smoke job so it only
+    # runs when the deploy stack may have changed.
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-26.04
+    outputs:
+      deploy: ${{ steps.filter.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            deploy:
+              - 'deploy/**'
+              - '.github/workflows/check.yml'
+
+  # Informational smoke test of the compose stack; runs only when deploy files
+  # change, so skipped jobs never block the merge queue.
+  compose-smoke:
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate compose file
+        run: docker compose -f deploy/compose/compose.yaml config -q
+      - name: Build and start the stack
+        run: HTTP_PORT=18080 docker compose -f deploy/compose/compose.yaml -p ci-smoke up -d --build
+      - name: Probe the site endpoints
+        run: |
+          curl -fsS -o /dev/null http://127.0.0.1:18080/status.json
+          curl -fsS -o /dev/null http://127.0.0.1:18080/
+          curl -fsS -o /dev/null http://127.0.0.1:18080/demo-ok/
+      - name: Tear down
+        if: always()
+        run: docker compose -f deploy/compose/compose.yaml -p ci-smoke down -v

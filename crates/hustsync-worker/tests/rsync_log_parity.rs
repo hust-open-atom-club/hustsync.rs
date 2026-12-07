@@ -89,6 +89,7 @@ fn extract_size_empty_log_returns_empty() {
 // We produce real ExitStatus values by running `sh -c "exit N"` and collecting
 // the status — no unsafe casting needed.
 
+#[cfg(unix)]
 fn exit_status_for(code: i32) -> std::process::ExitStatus {
     std::process::Command::new("sh")
         .arg("-c")
@@ -97,6 +98,7 @@ fn exit_status_for(code: i32) -> std::process::ExitStatus {
         .expect("sh must be available")
 }
 
+#[cfg(unix)]
 fn assert_known_code(code: i32, expected_suffix: &str) {
     let status = exit_status_for(code);
     let (returned_code, msg) = hustsync_internal::util::translate_rsync_exit_status(&status);
@@ -116,6 +118,7 @@ fn assert_known_code(code: i32, expected_suffix: &str) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn translate_known_exit_codes_are_non_empty_stable_strings() {
     // The 19 known exit codes from the Go rsyncExitValues map.
@@ -148,6 +151,7 @@ fn translate_known_exit_codes_are_non_empty_stable_strings() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn translate_unknown_exit_code_returns_code_but_no_message() {
     // Code 99 is not in the Go map; Go returns exitCode=99, msg="".
@@ -161,6 +165,7 @@ fn translate_unknown_exit_code_returns_code_but_no_message() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn translate_three_spot_check_exit_codes() {
     // Spot-check a representive trio: 0 (success), 23 (partial), 35 (timeout).

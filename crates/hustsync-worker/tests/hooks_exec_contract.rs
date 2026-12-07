@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Contract tests for `ExecPostHook` — env inject, order, timeout.
 //!
 //! Each test spawns the hook with a shell command that writes a marker

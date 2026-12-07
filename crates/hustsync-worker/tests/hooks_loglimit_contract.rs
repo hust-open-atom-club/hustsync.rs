@@ -47,8 +47,13 @@ async fn pre_exec_creates_fresh_file_and_symlink() {
 
     // Go writes a bare `latest` symlink sibling in the log dir.
     let link = ctx.log_dir.join("latest");
-    let target = std::fs::read_link(&link).unwrap();
-    assert_eq!(target, ctx.log_file);
+    #[cfg(unix)]
+    {
+        let target = std::fs::read_link(&link).unwrap();
+        assert_eq!(target, ctx.log_file);
+    }
+    #[cfg(not(unix))]
+    assert!(link.is_file(), "non-unix fallback writes a plain file");
 
     // The env was surfaced with the new log path. HUSTSYNC_LOG_FILE is
     // canonical; TUNASYNC_LOG_FILE remains a legacy alias with the same value.
@@ -164,6 +169,11 @@ async fn post_fail_renames_to_fail_and_updates_symlink() {
 
     // Symlink points at the .fail file.
     let link = ctx.log_dir.join("latest");
-    let target = std::fs::read_link(&link).unwrap();
-    assert_eq!(target, failed);
+    #[cfg(unix)]
+    {
+        let target = std::fs::read_link(&link).unwrap();
+        assert_eq!(target, failed);
+    }
+    #[cfg(not(unix))]
+    assert!(link.is_file(), "non-unix fallback writes a plain file");
 }
