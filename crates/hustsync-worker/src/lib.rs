@@ -207,6 +207,9 @@ pub struct Worker {
     concurrent: usize,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
+    /// Tells the status relay to send what is queued and stop.
+    drain: CancellationToken,
+    relay: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     pub http_client: Option<Client>,
 }
@@ -286,6 +289,8 @@ impl Worker {
             concurrent,
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
+            drain: CancellationToken::new(),
+            relay: Mutex::new(None),
             http_client: None,
         };
 
@@ -641,9 +646,16 @@ impl Worker {
         let worker_name = self.name();
         let schedule_queue = Arc::clone(&self.schedule_queue);
         let jobs_handle = Arc::clone(&self.jobs);
+        let drain = self.drain.clone();
 
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
+        let relay = tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    m = rx.recv() => m,
+                    () = drain.cancelled() => rx.try_recv().ok(),
+                };
+                let Some(msg) = msg else { break };
                 let (Some(client), Some(manager_cfg)) = (&http_client, &cfg.manager) else {
                     continue;
                 };
@@ -744,6 +756,7 @@ impl Worker {
                 }
             }
         });
+        *self.relay.lock().await = Some(relay);
     }
 
     /// Spawn the dispatch ticker that fires ready jobs every 5 seconds.
@@ -773,7 +786,8 @@ impl Worker {
         });
     }
 
-    /// Send Halt to all job actors and join them. There is no overall deadline here.
+    /// Send Halt to all job actors and join them, with no overall deadline, then give
+    /// the relay up to 10 s to send what is queued.
     // The complexity lint over-counts here because it accumulates closure complexity
     // from `start_message_relay`'s spawned async block into this function's score.
     #[allow(clippy::cognitive_complexity)]
@@ -791,6 +805,18 @@ impl Worker {
         while let Some(res) = handles.join_next().await {
             if let Err(e) = res {
                 tracing::error!("Job actor panicked or cancelled: {}", e);
+            }
+        }
+        self.drain.cancel();
+        let relay = self.relay.lock().await.take();
+        if let Some(relay) = relay {
+            let abort = relay.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(10), relay)
+                .await
+                .is_err()
+            {
+                abort.abort();
+                tracing::warn!("Gave up telling the manager the last job states");
             }
         }
         tracing::info!("Worker fully stopped.");
@@ -1269,6 +1295,276 @@ mod tests {
 
         handle_a.abort();
         handle_b.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_reports_interrupted_jobs_before_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Bodies = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+        async fn record(State(log): State<Bodies>, uri: Uri, body: String) -> StatusCode {
+            let json = serde_json::from_str(&body).unwrap_or_default();
+            log.lock().await.push((uri.path().to_string(), json));
+            StatusCode::OK
+        }
+
+        async fn last(log: &Bodies, path: &str) -> Option<serde_json::Value> {
+            let log = log.lock().await;
+            log.iter()
+                .rev()
+                .find(|(p, _)| p == path)
+                .map(|(_, v)| v.clone())
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let log = Bodies::default();
+        let app = axum::Router::new()
+            .fallback(any(record))
+            .with_state(Arc::clone(&log));
+        let manager = tokio::spawn(axum::serve(listener, app).into_future());
+
+        let tmp = tempfile::tempdir()?;
+        let dir = |d: &str| Some(tmp.path().join(d).to_string_lossy().into_owned());
+        let mut cfg = worker_config_with_managers(vec![url]);
+        cfg.global = Some(WorkerGlobalConfig {
+            mirror_dir: dir("data"),
+            log_dir: dir("log"),
+            ..cfg.global.unwrap_or_default()
+        });
+        cfg.server = Some(WorkerServerConfig {
+            listen_port: Some(0),
+            ..cfg.server.unwrap_or_default()
+        });
+        cfg.mirrors = Some(vec![command_mirror("slow", "sleep 30")]);
+        let worker = Arc::new(Worker::new(cfg));
+        let run = tokio::spawn({
+            let w = Arc::clone(&worker);
+            async move { w.run().await }
+        });
+
+        let path = "/workers/broadcast-worker/jobs/slow";
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while last(&log, path)
+                .await
+                .is_none_or(|v| v["status"] != "syncing")
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        worker.exit_token.cancel();
+        tokio::time::timeout(Duration::from_secs(8), run).await??;
+        let status = last(&log, path).await.ok_or("no status")?;
+        assert_eq!(status["status"], "failed", "{status}");
+        assert_eq!(status["error_msg"], "worker stopped", "{status}");
+        manager.abort();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_preserves_stopped_suppression_while_draining()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Bodies = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+        #[derive(Clone)]
+        struct GateState {
+            log: Bodies,
+            gate: Arc<tokio::sync::Notify>,
+            slow_hit: Arc<tokio::sync::Notify>,
+            gated: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        async fn record(State(st): State<GateState>, uri: Uri, body: String) -> StatusCode {
+            if uri.path().ends_with("/jobs/slow")
+                && !st.gated.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                st.slow_hit.notify_waiters();
+                st.gate.notified().await;
+            }
+            let json = serde_json::from_str(&body).unwrap_or_default();
+            st.log.lock().await.push((uri.path().to_string(), json));
+            StatusCode::OK
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let log = Bodies::default();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let slow_hit = Arc::new(tokio::sync::Notify::new());
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = axum::Router::new()
+            .fallback(any(record))
+            .with_state(GateState {
+                log: Arc::clone(&log),
+                gate: Arc::clone(&gate),
+                slow_hit: Arc::clone(&slow_hit),
+                gated,
+            });
+        let manager = tokio::spawn(axum::serve(listener, app).into_future());
+
+        let tmp = tempfile::tempdir()?;
+        let dir = |d: &str| Some(tmp.path().join(d).to_string_lossy().into_owned());
+        let mut cfg = worker_config_with_managers(vec![url]);
+        cfg.global = Some(WorkerGlobalConfig {
+            mirror_dir: dir("data"),
+            log_dir: dir("log"),
+            ..cfg.global.unwrap_or_default()
+        });
+        cfg.server = Some(WorkerServerConfig {
+            listen_port: Some(0),
+            ..cfg.server.unwrap_or_default()
+        });
+        cfg.mirrors = Some(vec![
+            command_mirror("slow", "sleep 30"),
+            command_mirror("stopped", "sleep 30"),
+        ]);
+        let worker = Arc::new(Worker::new(cfg));
+        let run = tokio::spawn({
+            let w = Arc::clone(&worker);
+            async move { w.run().await }
+        });
+
+        // Wait until the dispatch ticker has fired and the relay is blocked on `slow`.
+        tokio::time::timeout(Duration::from_secs(10), slow_hit.notified()).await?;
+
+        // Pause the second job while the relay is blocked on the first message.
+        let stopped_job = worker.jobs.read().await.get("stopped").cloned();
+        if let Some(job) = stopped_job {
+            let _ = job.send_ctrl(crate::job::CtrlAction::Stop).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while job.state() != crate::job::STATE_PAUSED {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        let _ = worker
+            .manager_tx
+            .send(JobMessage {
+                status: hustsync_internal::status::SyncStatus::Success,
+                name: "stopped".into(),
+                msg: String::new(),
+                schedule: false,
+                upstream: "https://example.invalid/".into(),
+                size: None,
+                is_master: true,
+            })
+            .await;
+
+        worker.exit_token.cancel();
+        gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(8), run).await??;
+
+        let entries = log.lock().await.clone();
+        assert!(
+            !entries.iter().any(|(p, v)| {
+                p == "/workers/broadcast-worker/jobs/stopped" && v["status"] == "success"
+            }),
+            "paused job leaked report during drain: {entries:?}"
+        );
+        manager.abort();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_does_not_report_failed_for_queued_job()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Bodies = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+        async fn record(State(log): State<Bodies>, uri: Uri, body: String) -> StatusCode {
+            let json = serde_json::from_str(&body).unwrap_or_default();
+            log.lock().await.push((uri.path().to_string(), json));
+            StatusCode::OK
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let log = Bodies::default();
+        let app = axum::Router::new()
+            .fallback(any(record))
+            .with_state(Arc::clone(&log));
+        let manager = tokio::spawn(axum::serve(listener, app).into_future());
+
+        let tmp = tempfile::tempdir()?;
+        let dir = |d: &str| Some(tmp.path().join(d).to_string_lossy().into_owned());
+        let mut cfg = worker_config_with_managers(vec![url]);
+        cfg.global = Some(WorkerGlobalConfig {
+            concurrent: Some(1),
+            mirror_dir: dir("data"),
+            log_dir: dir("log"),
+            ..cfg.global.unwrap_or_default()
+        });
+        cfg.server = Some(WorkerServerConfig {
+            listen_port: Some(0),
+            ..cfg.server.unwrap_or_default()
+        });
+        cfg.mirrors = Some(vec![
+            command_mirror("slow", "sleep 30"),
+            command_mirror("queued", "sleep 30"),
+        ]);
+        let worker = Arc::new(Worker::new(cfg));
+        let run = tokio::spawn({
+            let w = Arc::clone(&worker);
+            async move { w.run().await }
+        });
+
+        let first_path = "/workers/broadcast-worker/jobs/slow";
+        let second_path = "/workers/broadcast-worker/jobs/queued";
+        let running_path = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                {
+                    let guard = log.lock().await;
+                    if let Some((p, _)) = guard.iter().find(|(p, v)| {
+                        (p == first_path || p == second_path) && v["status"] == "syncing"
+                    }) {
+                        break p.clone();
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let waiting_name = if running_path == first_path {
+            "queued"
+        } else {
+            "slow"
+        };
+        let waiting_path = if running_path == first_path {
+            second_path
+        } else {
+            first_path
+        };
+
+        // Ensure the other mirror is queued waiting for the single permit.
+        let queued_job = worker.jobs.read().await.get(waiting_name).cloned();
+        if let Some(q) = queued_job {
+            let _ = q.send_ctrl(crate::job::CtrlAction::Start).await;
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        worker.exit_token.cancel();
+        tokio::time::timeout(Duration::from_secs(8), run).await??;
+
+        let entries = log.lock().await.clone();
+        assert!(
+            entries.iter().any(|(p, v)| p == &running_path
+                && v["status"] == "failed"
+                && v["error_msg"] == "worker stopped"),
+            "running job did not report worker stopped: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|(p, v)| p == waiting_path && v["status"] == "failed"),
+            "queued job that never started reported failed: {entries:?}"
+        );
+        manager.abort();
+        Ok(())
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

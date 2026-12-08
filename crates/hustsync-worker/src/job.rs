@@ -317,6 +317,9 @@ impl JobActor {
                 tracing::warn!("Job {} pre_job hook aborted: {}", name, e);
                 Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
                 if cancel.is_cancelled() {
+                    if state.load(Ordering::Acquire) == STATE_HALTING {
+                        report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                    }
                     return Err(ProviderError::Terminated);
                 }
                 let msg = format!("error exec hook pre_job: {e}");
@@ -337,7 +340,13 @@ impl JobActor {
             // 3a. pre_exec — may rotate log files, mutate ctx.env / ctx.log_file.
             let pre_exec_res = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(ProviderError::Terminated),
+                () = cancel.cancelled() => {
+                    Self::run_post(PostPhase::PostFail, &hooks, pre_job_count, &mut hook_ctx).await;
+                    if state.load(Ordering::Acquire) == STATE_HALTING {
+                        report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                    }
+                    return Err(ProviderError::Terminated);
+                }
                 res = Self::run_pre(PrePhase::PreExec, &hooks, &mut hook_ctx) => res,
             };
             let pre_exec_count = match pre_exec_res {
@@ -347,6 +356,9 @@ impl JobActor {
                     Self::run_post(PostPhase::PostFail, &hooks, n, &mut hook_ctx).await;
                     Self::run_post(PostPhase::PostFail, &hooks, pre_job_count, &mut hook_ctx).await;
                     if cancel.is_cancelled() {
+                        if state.load(Ordering::Acquire) == STATE_HALTING {
+                            report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                        }
                         return Err(ProviderError::Terminated);
                     }
                     let msg = format!("error exec hook pre_exec: {e}");
@@ -391,6 +403,10 @@ impl JobActor {
                         .await;
 
                     let current_state = state.load(Ordering::Acquire);
+                    if current_state == STATE_HALTING {
+                        report(SyncStatus::Failed, "worker stopped".into(), false).await;
+                        return Err(ProviderError::Terminated);
+                    }
                     if cancel.is_cancelled()
                         || current_state == STATE_PAUSED
                         || current_state == STATE_DISABLED
@@ -516,7 +532,12 @@ impl JobActor {
                         self.disabled.notify_waiters();
                     }
                     Some(CtrlAction::Halt) => {
-                        self.state.store(STATE_HALTING, Ordering::Release);
+                        if !matches!(
+                            self.state.load(Ordering::Acquire),
+                            STATE_PAUSED | STATE_DISABLED
+                        ) {
+                            self.state.store(STATE_HALTING, Ordering::Release);
+                        }
                         return;
                     }
                     Some(CtrlAction::Ping) => {}
