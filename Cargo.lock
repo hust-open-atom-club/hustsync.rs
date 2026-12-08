@@ -926,6 +926,7 @@ dependencies = [
  "hustsync-internal",
  "hustsync-manager",
  "hustsync-worker",
+ "libc",
  "tokio",
  "tracing",
  "windows-services",
