@@ -1,7 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-mod pidfile;
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,7 +12,6 @@ use hustsync_config_parser::{
 };
 use hustsync_manager::Manager;
 use hustsync_worker::Worker;
-use pidfile::PidFileGuard;
 use tracing::{info, warn};
 
 #[cfg(windows)]
@@ -122,9 +119,9 @@ struct ManagerArgs {
     /// Enable systemd-compactiable logging
     #[arg(long)]
     with_systemd: bool,
-    /// Write the manager process ID to `FILE` (and remove it on clean exit)
-    #[arg(long, alias = "pid-file", value_name = "pidfile", value_hint = FilePath)]
-    pidfile: Option<PathBuf>,
+    /// The pid file of the manager process
+    #[arg(long, default_value = "/run/hustsync/hustsync.manager.pid")]
+    pidfile: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -141,8 +138,7 @@ struct WorkerArgs {
     /// Enable systemd-compactiable logging
     #[arg(long)]
     with_systemd: bool,
-    /// Write the worker process ID to `FILE` (and remove it on clean exit)
-    #[arg(long, alias = "pidfile", value_name = "pid-file", value_hint = FilePath)]
+    #[arg(long, value_name = "pid-file", value_hint = FilePath)]
     pid_file: Option<PathBuf>,
 }
 
@@ -199,10 +195,6 @@ async fn start_manager(
             warn!("Error initializing manager: {err}.");
             std::process::exit(1);
         }
-    };
-    let _pidfile_guard = match manager_args.pidfile {
-        Some(path) => Some(PidFileGuard::create(path).with_context(|| "write manager pidfile")?),
-        None => None,
     };
     info!("Run hustsync manager server.");
 
@@ -271,10 +263,6 @@ async fn start_worker(
     info!("Initializing HustSync Worker...");
 
     let worker = Arc::new(Worker::new(config));
-    let _pidfile_guard = match worker_args.pid_file {
-        Some(path) => Some(PidFileGuard::create(path).with_context(|| "write worker pidfile")?),
-        None => None,
-    };
 
     // A signal or a service stop cancels the exit token; the worker's own shutdown path cleans up.
     let exit_token = worker.exit_token.clone();
@@ -406,58 +394,6 @@ mod tests {
             cli.log_file.as_deref(),
             Some(Path::new("C:\\hustsync\\worker.log"))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn manager_pidfile_is_optional_and_accepts_both_flag_spellings() -> Result<()> {
-        let cli = Cli::try_parse_from(["hustsync", "manager"])?;
-        match cli.command {
-            Commands::Manager(args) => assert!(args.pidfile.is_none()),
-            Commands::Worker(_) => anyhow::bail!("expected manager command"),
-        }
-
-        let cli = Cli::try_parse_from(["hustsync", "manager", "--pidfile", "/tmp/mgr.pid"])?;
-        match cli.command {
-            Commands::Manager(args) => {
-                assert_eq!(args.pidfile, Some(PathBuf::from("/tmp/mgr.pid")));
-            }
-            Commands::Worker(_) => anyhow::bail!("expected manager command"),
-        }
-
-        let cli = Cli::try_parse_from(["hustsync", "manager", "--pid-file", "/tmp/mgr2.pid"])?;
-        match cli.command {
-            Commands::Manager(args) => {
-                assert_eq!(args.pidfile, Some(PathBuf::from("/tmp/mgr2.pid")));
-            }
-            Commands::Worker(_) => anyhow::bail!("expected manager command"),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn worker_pidfile_is_optional_and_accepts_both_flag_spellings() -> Result<()> {
-        let cli = Cli::try_parse_from(["hustsync", "worker"])?;
-        match cli.command {
-            Commands::Worker(args) => assert!(args.pid_file.is_none()),
-            Commands::Manager(_) => anyhow::bail!("expected worker command"),
-        }
-
-        let cli = Cli::try_parse_from(["hustsync", "worker", "--pid-file", "/tmp/wrk.pid"])?;
-        match cli.command {
-            Commands::Worker(args) => {
-                assert_eq!(args.pid_file, Some(PathBuf::from("/tmp/wrk.pid")));
-            }
-            Commands::Manager(_) => anyhow::bail!("expected worker command"),
-        }
-
-        let cli = Cli::try_parse_from(["hustsync", "worker", "--pidfile", "/tmp/wrk2.pid"])?;
-        match cli.command {
-            Commands::Worker(args) => {
-                assert_eq!(args.pid_file, Some(PathBuf::from("/tmp/wrk2.pid")));
-            }
-            Commands::Manager(_) => anyhow::bail!("expected worker command"),
-        }
         Ok(())
     }
 }
