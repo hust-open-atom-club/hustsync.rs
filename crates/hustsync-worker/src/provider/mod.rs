@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -11,8 +11,6 @@ use tokio_util::sync::CancellationToken;
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
 
 use hustsync_config_parser::{MirrorConfig, WorkerConfig};
 use hustsync_internal::util::{expand_tilde, format_path};
@@ -26,7 +24,7 @@ pub mod rsync_provider;
 pub mod runner;
 pub mod two_stage_rsync_provider;
 
-pub use runner::{Job, Runner};
+pub use runner::{Docker, Job, PreparedCommand, Runner};
 
 /// Base rsync arguments shared by both the standard rsync provider (full
 /// sync) and the two-stage provider's stage-2 pass.
@@ -104,6 +102,70 @@ impl CommonProviderConfig {
     /// Stops the running job.
     pub(crate) async fn stop(&self, pgid: &AtomicU32) {
         self.runner.stop(&self.name, pgid).await;
+    }
+}
+
+pub(crate) struct ActiveCancelGuard<'a>(&'a std::sync::Mutex<Option<CancellationToken>>);
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+pub(crate) fn arm_cancel<'a>(
+    slot: &'a std::sync::Mutex<Option<CancellationToken>>,
+    parent: &CancellationToken,
+) -> (CancellationToken, ActiveCancelGuard<'a>) {
+    let token = parent.child_token();
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(token.clone());
+    }
+    (token, ActiveCancelGuard(slot))
+}
+
+pub(crate) fn fire_cancel(slot: &std::sync::Mutex<Option<CancellationToken>>) {
+    if let Ok(guard) = slot.lock()
+        && let Some(token) = guard.as_ref()
+    {
+        token.cancel();
+    }
+}
+
+pub(crate) async fn prepare_cancellable(
+    common: &CommonProviderConfig,
+    cancel: &CancellationToken,
+) -> Result<(), ProviderError> {
+    prepare_cancellable_with(
+        &common.runner,
+        &common.name,
+        cancel,
+        &runner::resolve_docker_bin(),
+        runner::DEFAULT_DOCKER_TIMEOUTS,
+    )
+    .await
+}
+
+pub(crate) async fn prepare_cancellable_with(
+    runner: &Runner,
+    name: &str,
+    cancel: &CancellationToken,
+    docker_bin: &Path,
+    timeouts: runner::DockerTimeouts,
+) -> Result<(), ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::Terminated),
+        res = runner.prepare_with(name, docker_bin, timeouts) => {
+            res?;
+            if cancel.is_cancelled() {
+                let _ = runner.finish_with(name, docker_bin, timeouts, true).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -351,6 +413,35 @@ macro_rules! impl_provider_getters {
 
 pub(crate) use impl_provider_getters;
 
+pub(crate) struct PgidGuard<'a>(pub &'a AtomicU32);
+
+impl Drop for PgidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+async fn finish_after_cancel_logged(common: &CommonProviderConfig) {
+    if let Err(finish_err) = common.runner.finish_after_cancel(&common.name).await {
+        tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
+    }
+}
+
+async fn stop_and_reap_child(
+    child: &mut tokio::process::Child,
+    err: ProviderError,
+    pgid: &AtomicU32,
+    common: &CommonProviderConfig,
+) -> ProviderError {
+    tracing::warn!("{}: {err}", common.name);
+    common.stop(pgid).await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    pgid.store(0, Ordering::Release);
+    finish_after_cancel_logged(common).await;
+    err
+}
+
 /// Waits for `child`, stopping it on cancel or timeout; `Duration::ZERO` disables the timeout.
 pub(crate) async fn run_child_with_cancellation(
     child: &mut tokio::process::Child,
@@ -367,17 +458,20 @@ pub(crate) async fn run_child_with_cancellation(
         }
     };
     let err = tokio::select! {
+        biased;
+        () = cancel.cancelled() => ProviderError::Terminated,
         res = child.wait() => {
+            pgid.store(0, Ordering::Release);
+            if cancel.is_cancelled() {
+                finish_after_cancel_logged(common).await;
+                return Err(ProviderError::Terminated);
+            }
+            common.runner.finish(&common.name).await?;
             return res.map_err(ProviderError::Io);
         }
-        () = cancel.cancelled() => ProviderError::Terminated,
         () = limit => ProviderError::Timeout(timeout),
     };
-    tracing::warn!("{}: {err}", common.name);
-    common.stop(pgid).await;
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    Err(err)
+    Err(stop_and_reap_child(child, err, pgid, common).await)
 }
 
 /// Execution context passed into every `run()` call.
@@ -574,6 +668,35 @@ pub fn build_provider(
         codes
     };
 
+    let runner = Runner::new(
+        g_cfg.docker.as_ref(),
+        m_cfg,
+        g_cfg.global.as_ref().and_then(|g| g.name.as_deref()),
+    );
+    let is_docker = matches!(runner, Runner::Docker(_));
+    let (mirror_dir, log_dir, log_file) = if is_docker {
+        (
+            runner::absolutize(&mirror_dir),
+            runner::absolutize(&log_dir),
+            runner::absolutize(&log_file),
+        )
+    } else {
+        (mirror_dir, log_dir, log_file)
+    };
+    let exclude_file = m_cfg
+        .exclude_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let expanded = expand_tilde(f);
+            if is_docker {
+                runner::absolutize(&expanded)
+            } else {
+                expanded
+            }
+        });
+
     let common = CommonProviderConfig {
         name: name.to_string(),
         upstream_url: m_cfg.upstream.clone().unwrap_or_default(),
@@ -586,7 +709,7 @@ pub fn build_provider(
         env: m_cfg.env.clone().unwrap_or_default(),
         is_master,
         success_exit_codes,
-        runner: Runner::default(),
+        runner,
     };
 
     match p_type {
@@ -604,7 +727,7 @@ pub fn build_provider(
                 command: m_cfg.command.clone().unwrap_or_else(|| "rsync".to_string()),
                 username: m_cfg.username.clone(),
                 password: m_cfg.password.clone(),
-                exclude_file: m_cfg.exclude_file.as_deref().map(expand_tilde),
+                exclude_file,
                 rsync_options: m_cfg.rsync_options.clone().unwrap_or_default(),
                 global_options: global
                     .and_then(|g| g.rsync_options.clone())
@@ -628,7 +751,7 @@ pub fn build_provider(
                     .unwrap_or_else(|| "debian".to_string()),
                 username: m_cfg.username.clone(),
                 password: m_cfg.password.clone(),
-                exclude_file: m_cfg.exclude_file.as_deref().map(expand_tilde),
+                exclude_file,
                 extra_options: m_cfg.rsync_options.clone().unwrap_or_default(),
                 rsync_no_timeout: m_cfg.rsync_no_timeout.unwrap_or(false),
                 rsync_timeout: m_cfg.rsync_timeout,
