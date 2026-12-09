@@ -120,3 +120,52 @@ async fn manager_links_show_outages() -> Res {
     ));
     Ok(())
 }
+
+#[cfg(feature = "influx")]
+#[tokio::test]
+async fn worker_push_honors_instance_override() -> Res {
+    use std::time::Duration;
+
+    use axum::{Router, routing::post as on_post};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::channel::<String>(4);
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/telegraf", sink.local_addr()?);
+    let recv = Router::new().route(
+        "/telegraf",
+        on_post(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body).await;
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    tokio::spawn(axum::serve(sink, recv).into_future());
+
+    let push_cfg = format!(
+        "instance = \"custom-node\"\n[[push]]\nurl = \"{url}\"\ninterval = 1\ngroups = [\"jobs\"]\n"
+    );
+    let tbl: toml::Table = toml::from_str(&push_cfg)?;
+    let s = state(
+        Arc::new(Semaphore::new(3)),
+        Metrics::new(Some(&tbl), Arc::default())?,
+    );
+    let client = reqwest::Client::new();
+    let handles = hustsync_worker::metrics::push(&s, "worker-default".into(), &client);
+    let body = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .ok_or("push channel closed")?;
+    handles.iter().for_each(tokio::task::JoinHandle::abort);
+
+    assert!(
+        body.contains("instance=custom-node"),
+        "missing configured instance in\n{body}"
+    );
+    assert!(
+        !body.contains("worker-default"),
+        "unexpected fallback worker name in\n{body}"
+    );
+    Ok(())
+}
