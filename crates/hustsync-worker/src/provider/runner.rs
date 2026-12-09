@@ -17,7 +17,7 @@ use hustsync_internal::util::expand_tilde;
 use tokio::process::Command;
 
 use super::ProviderError;
-use crate::cgroup::{self, Cgroups};
+use crate::cgroup::Cgroups;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DockerTimeouts {
@@ -185,10 +185,9 @@ impl Runner {
                 (cmd, env_file)
             }
             Self::Cgroup(cg, mem) => {
-                let dir = cg.create(job.name, *mem).await?;
                 let mut cmd = Command::new(prog);
                 cmd.envs(job.env);
-                if let Err(err) = cgroup::attach(&mut cmd, &dir) {
+                if let Err(err) = cg.enter(job.name, *mem, &mut cmd).await {
                     let _ = cg.finish(job.name).await;
                     return Err(ProviderError::Io(err));
                 }
@@ -210,7 +209,15 @@ impl Runner {
         })
     }
 
-    /// Stops the running job: `docker stop` for containers, then the process group.
+    /// Hands a spawned child to its cgroup where it cannot join before exec.
+    pub fn adopt(&self, name: &str, child: &tokio::process::Child) -> std::io::Result<()> {
+        match self {
+            Self::Cgroup(cg, _) => cg.adopt(name, child),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stops the running job: `docker stop` or the cgroup first, then the process group.
     pub async fn stop(&self, name: &str, pgid: &AtomicU32) {
         self.stop_with(name, pgid, &resolve_docker_bin(), DEFAULT_DOCKER_TIMEOUTS)
             .await;
@@ -224,18 +231,23 @@ impl Runner {
         docker_bin: &Path,
         timeouts: DockerTimeouts,
     ) {
-        if let Self::Docker(d) = self {
-            let cname = d.container_name(name);
-            if let Err(e) =
-                docker_checked_bin(docker_bin, &["stop", "-t", "2", &cname], timeouts.cmd).await
-            {
-                tracing::warn!("{e}");
-                if let Err(rm_err) =
-                    docker_checked_bin(docker_bin, &["rm", "-f", &cname], timeouts.cmd).await
+        match self {
+            Self::Docker(d) => {
+                let cname = d.container_name(name);
+                if let Err(e) =
+                    docker_checked_bin(docker_bin, &["stop", "-t", "2", &cname], timeouts.cmd).await
                 {
-                    tracing::warn!("{rm_err}");
+                    tracing::warn!("{e}");
+                    if let Err(rm_err) =
+                        docker_checked_bin(docker_bin, &["rm", "-f", &cname], timeouts.cmd).await
+                    {
+                        tracing::warn!("{rm_err}");
+                    }
                 }
             }
+            #[cfg(windows)]
+            Self::Cgroup(cg, _) => cg.kill(name),
+            _ => {}
         }
         #[cfg(unix)]
         super::terminate_pgid(pgid, name).await;

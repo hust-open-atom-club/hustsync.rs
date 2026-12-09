@@ -1,4 +1,4 @@
-//! One cgroup per job (v1 or v2): memory limit, leftover cleanup and OOM detection.
+//! Linux cgroups (v1 or v2), one per job: memory limit, leftover cleanup and OOM detection.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +14,7 @@ use std::{
 };
 
 use hustsync_config_parser::{MemBytes, WorkerCgroupConfig};
-use tokio::fs;
+use tokio::{fs, process::Command};
 
 /// Where the worker moves itself in implicit mode, so its parent group can hold children.
 const OWN: &str = "__worker";
@@ -128,12 +128,6 @@ impl Cgroups {
 
     /// Finds the parent group and scopes job subdirectories to `worker_name`, reaping any stale ones.
     pub fn init_for_worker(cfg: &WorkerCgroupConfig, worker_name: &str) -> io::Result<Self> {
-        if !cfg!(target_os = "linux") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cgroup needs Linux",
-            ));
-        }
         let base = Path::new(cfg.base_path.as_deref().unwrap_or("/sys/fs/cgroup"));
         let ver = if base.join("cgroup.controllers").exists() {
             Version::V2
@@ -167,12 +161,12 @@ impl Cgroups {
                 )));
             }
             if cg.parent != root {
-                cg.adopt()?;
+                cg.move_self()?;
             } else if let Err(e) =
                 std::fs::write(cg.parent.join("cgroup.subtree_control"), "+memory")
             {
                 if e.raw_os_error() == Some(libc_ebusy()) {
-                    cg.adopt()?;
+                    cg.move_self()?;
                 } else {
                     return Err(e);
                 }
@@ -262,6 +256,24 @@ impl Cgroups {
         Ok(dir)
     }
 
+    /// Creates `name`'s group and makes `cmd` join it before exec.
+    pub async fn enter(
+        &self,
+        name: &str,
+        mem: Option<MemBytes>,
+        cmd: &mut Command,
+    ) -> io::Result<()> {
+        attach(cmd, &self.create(name, mem).await?)
+    }
+
+    /// Nothing to do once spawned: the child joined its group before exec.
+    pub const fn adopt(&self, _name: &str, _child: &tokio::process::Child) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Leftovers are killed by `finish`, after the job's own process group got its SIGTERM.
+    pub const fn kill(&self, _name: &str) {}
+
     /// Kills what is left in `name`'s group and removes it; returns whether the OOM killer fired.
     pub async fn finish(&self, name: &str) -> io::Result<bool> {
         let dir = self
@@ -279,7 +291,7 @@ impl Cgroups {
     }
 
     /// Moves every process of the parent into `__worker`, since a v2 group with children must be empty.
-    fn adopt(&self) -> io::Result<()> {
+    fn move_self(&self) -> io::Result<()> {
         let own = self.parent.join(OWN);
         if !own.exists() {
             std::fs::create_dir(&own)?;
@@ -300,8 +312,7 @@ impl Cgroups {
 }
 
 /// Moves the child into `dir` between fork and exec, so nothing it spawns escapes.
-#[cfg(target_os = "linux")]
-pub fn attach(cmd: &mut tokio::process::Command, dir: &Path) -> io::Result<()> {
+pub fn attach(cmd: &mut Command, dir: &Path) -> io::Result<()> {
     use nix::{
         fcntl::{OFlag, open},
         sys::stat::Mode,
@@ -323,14 +334,6 @@ pub fn attach(cmd: &mut tokio::process::Command, dir: &Path) -> io::Result<()> {
         });
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn attach(_cmd: &mut tokio::process::Command, _dir: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "cgroup needs Linux",
-    ))
 }
 
 /// The worker's own group, from `/proc/self/cgroup`.

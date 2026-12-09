@@ -34,10 +34,72 @@ pub struct CmdProvider {
     active_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 
+fn split_command(command: &str) -> Option<Vec<String>> {
+    if cfg!(windows) {
+        split_command_windows(command)
+    } else {
+        shlex::split(command)
+    }
+}
+
+/// Splits a command string on whitespace while preserving literal Windows backslashes.
+fn split_command_windows(command: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        args.push(current);
+    }
+    Some(args)
+}
+
 impl CmdProvider {
     pub fn new(config: CmdProviderConfig) -> Result<Self, ProviderError> {
-        let cmd_args = shlex::split(&config.command)
-            .ok_or_else(|| ProviderError::Config("Failed to parse command with shlex".into()))?;
+        let cmd_args = split_command(&config.command)
+            .ok_or_else(|| ProviderError::Config("Failed to parse command".into()))?;
         Self::with_argv(config, ProviderType::Command, cmd_args)
     }
 
@@ -354,5 +416,20 @@ mod tests {
 
         // At this point, thanks to process_group(0) and kill(-pid),
         // there should be no "sleep 100" processes left related to this test.
+    }
+
+    #[test]
+    fn split_command_windows_preserves_backslashes_and_quotes() {
+        let parsed = split_command_windows(r#"C:\tools\sync.exe --dir "C:\a b\c" 'D:\x y'"#);
+        assert_eq!(
+            parsed,
+            Some(vec![
+                r"C:\tools\sync.exe".to_string(),
+                "--dir".to_string(),
+                r"C:\a b\c".to_string(),
+                r"D:\x y".to_string(),
+            ])
+        );
+        assert_eq!(split_command_windows(r#""unclosed"#), None);
     }
 }
