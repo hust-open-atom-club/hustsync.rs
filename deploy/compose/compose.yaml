@@ -42,6 +42,7 @@ services:
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - data:/srv/mirror:ro
+      - access:/var/log/access
     depends_on: [manager, web]
     restart: unless-stopped
 
@@ -65,17 +66,57 @@ services:
       - loki:/loki
     restart: unless-stopped
 
+  # DB-IP's free city database, CC BY 4.0, fetched once a month.
+  geoip:
+    image: alpine:3.23
+    profiles: [monitoring]
+    command:
+      - sh
+      - -c
+      - >-
+        f=/geoip/dbip-city-lite.mmdb;
+        [ -s $$f ] && [ -z "$$(find $$f -mtime +31)" ] ||
+        { wget -qO- https://download.db-ip.com/free/dbip-city-lite-$$(date +%Y-%m).mmdb.gz | gunzip > $$f.new && mv $$f.new $$f; }
+    volumes:
+      - geoip:/geoip
+
+  # Periodically refreshes GeoIP and truncates large access logs so the volume stays bounded.
+  housekeeper:
+    image: alpine:3.23
+    profiles: [monitoring]
+    command:
+      - sh
+      - -c
+      - >-
+        while true; do
+          sleep 3600;
+          f=/geoip/dbip-city-lite.mmdb;
+          [ -s $$f ] && [ -z "$$(find $$f -mtime +31)" ] ||
+          { wget -qO- https://download.db-ip.com/free/dbip-city-lite-$$(date +%Y-%m).mmdb.gz | gunzip > $$f.new && mv -f $$f.new $$f || rm -f $$f.new; };
+          log=/var/log/access/access.log;
+          [ -f $$log ] && [ $$(wc -c < $$log) -gt 104857600 ] && { cp -f $$log $$log.1 && : > $$log; };
+        done
+    volumes:
+      - geoip:/geoip
+      - access:/var/log/access
+    restart: unless-stopped
+
   alloy:
     image: grafana/alloy:v1.20.1
     profiles: [monitoring]
     environment:
       HUSTSYNC_WORKER: ${HUSTSYNC_WORKER:-worker}
-    command: run /etc/alloy/config.alloy --storage.path=/var/lib/alloy
+    command: run /etc/alloy/config.alloy --storage.path=/var/lib/alloy --server.http.listen-addr=0.0.0.0:12345
     volumes:
       - ../alloy/config.alloy:/etc/alloy/config.alloy:ro
       - log:/var/log/hustsync:ro
+      - access:/var/log/access:ro
+      - geoip:/etc/alloy/geoip:ro
       - alloy:/var/lib/alloy
-    depends_on: [loki, prometheus]
+    depends_on:
+      loki: {condition: service_started}
+      prometheus: {condition: service_started}
+      geoip: {condition: service_completed_successfully}
     restart: unless-stopped
 
   influxdb:
@@ -118,3 +159,5 @@ volumes:
   alloy:
   influx:
   grafana:
+  access:
+  geoip:
