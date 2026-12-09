@@ -33,6 +33,26 @@ loki.process "sync" {
 
 loki.write "loki" {
 	endpoint {
-		url = "http://loki:3100/loki/api/v1/push"
+		url = coalesce(sys.env("LOKI_PUSH_URL"), "http://loki:3100/loki/api/v1/push")
+	}
+}
+
+otelcol.receiver.otlp "metrics" {
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		metrics = [otelcol.exporter.prometheus.p8s.input]
+	}
+}
+
+otelcol.exporter.prometheus "p8s" {
+	forward_to = [prometheus.remote_write.p8s.receiver]
+}
+
+prometheus.remote_write "p8s" {
+	endpoint {
+		url = coalesce(sys.env("PROMETHEUS_REMOTE_WRITE_URL"), "http://prometheus:9090/api/v1/write")
 	}
 }
