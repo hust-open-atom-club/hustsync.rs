@@ -411,3 +411,48 @@ async fn pushes_reach_the_target_as_line_protocol() -> Res {
     );
     Ok(())
 }
+
+#[cfg(feature = "otlp")]
+#[tokio::test]
+async fn pushes_reach_the_target_as_otlp_protobuf() -> Res {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::{body::Bytes, http::HeaderMap, routing::post as on_post};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::channel::<(Option<String>, Bytes)>(4);
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/metrics", sink.local_addr()?);
+    let recv = Router::new().route(
+        "/v1/metrics",
+        on_post(move |headers: HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let ct = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let _ = tx.send((ct, body)).await;
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(axum::serve(sink, recv).into_future());
+
+    let push = format!(
+        "instance = \"mgr-otlp\"\n[[push]]\nurl = \"{url}\"\nformat = \"otlp\"\ninterval = 1\ngroups = [\"syncs\"]\n"
+    );
+    let cfg: toml::Table = toml::from_str(&push)?;
+    let (mgr, _dir) = contract::manager_with(Some(cfg));
+    let app = Arc::clone(&mgr).make_router();
+    report(&app, "w1", "m1", "success").await?;
+    let run = tokio::spawn(Arc::clone(&mgr).run(std::future::pending()));
+
+    let (ct, body) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .ok_or("push channel closed")?;
+    run.abort();
+    assert_eq!(ct.as_deref(), Some("application/x-protobuf"));
+    assert!(!body.is_empty());
+    Ok(())
+}

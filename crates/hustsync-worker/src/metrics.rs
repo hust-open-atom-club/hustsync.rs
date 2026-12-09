@@ -37,6 +37,8 @@ pub struct Metrics {
     #[cfg(feature = "metrics")]
     board: Board<Group>,
     #[cfg(feature = "push")]
+    instance: Option<String>,
+    #[cfg(feature = "push")]
     push: Vec<metrics::push::Target<Group>>,
     #[cfg(feature = "metrics")]
     reach: Arc<crate::reach::Reach>,
@@ -64,6 +66,10 @@ impl Metrics {
         Ok(Self {
             #[cfg(feature = "metrics")]
             board: Board::new(cfg)?,
+            #[cfg(feature = "push")]
+            instance: cfg
+                .and_then(|c| c.instance.clone())
+                .filter(|v| !v.is_empty()),
             #[cfg(feature = "push")]
             push: metrics::push::Target::all(cfg.map_or(&[][..], |c| &c.push))?,
             #[cfg(feature = "metrics")]
@@ -163,15 +169,16 @@ fn links(reach: &crate::reach::Reach) -> Res<Vec<MetricFamily>> {
 #[cfg(feature = "push")]
 pub fn push(
     s: &std::sync::Arc<AppState>,
+    worker: String,
     client: &reqwest::Client,
-    worker_name: &str,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let weak = std::sync::Arc::downgrade(s);
     let origin = metrics::push::Origin {
         service: "hustsync-worker",
-        instance: worker_name.to_owned(),
+        instance: s.metrics.instance.clone().unwrap_or(worker),
+        start: std::time::SystemTime::now(),
     };
-    metrics::push::spawn(s.metrics.push.clone(), client, origin, move |g| {
+    let weak = std::sync::Arc::downgrade(s);
+    metrics::push::spawn(s.metrics.push.clone(), client, &origin, move |g| {
         let weak = std::sync::Weak::clone(&weak);
         async move {
             let s = weak.upgrade().ok_or("worker stopped")?;
