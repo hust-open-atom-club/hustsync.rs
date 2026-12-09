@@ -587,7 +587,7 @@ fn docker_bin_cmd<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(bin: &Path, args: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mirror(image: Option<&str>) -> MirrorConfig {
@@ -946,15 +946,15 @@ mod tests {
         );
     }
 
-    struct FakeDocker {
+    pub(crate) struct FakeDocker {
         _dir: tempfile::TempDir,
         state: PathBuf,
         log: PathBuf,
-        bin: PathBuf,
+        pub(crate) bin: PathBuf,
     }
 
     impl FakeDocker {
-        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        pub(crate) fn new() -> Result<Self, Box<dyn std::error::Error>> {
             let dir = tempfile::TempDir::new()?;
             let state = dir.path().join("state");
             std::fs::create_dir_all(&state)?;
@@ -981,11 +981,16 @@ mod tests {
 STATE='{state}'
 LOG='{log}'
 cmd="$1"
+if [ "$cmd" = "warmup" ]; then
+  exit 0
+fi
 echo "$cmd" >> "$LOG"
 if [ -f "$STATE/hang_stop" ] && [ "$cmd" = "stop" ]; then
+  : > "$STATE/stop_started"
   exec sleep 10
 fi
 if [ -f "$STATE/hang_prepare" ] && [ "$cmd" = "ps" ]; then
+  : > "$STATE/prepare_started"
   exec sleep 10
 fi
 case "$cmd" in
@@ -1074,18 +1079,31 @@ exit 0
             Ok(bin)
         }
 
-        fn flag(&self, name: &str) -> Result<(), std::io::Error> {
+        pub(crate) fn flag(&self, name: &str) -> Result<(), std::io::Error> {
             std::fs::write(self.state.join(name), b"1")
         }
 
-        fn take_calls(&self) -> Vec<String> {
+        #[cfg(unix)]
+        async fn wait_flag(&self, name: &str) -> Result<(), &'static str> {
+            let path = self.state.join(name);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !path.exists() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("timed out waiting for fake-docker flag");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn take_calls(&self) -> Vec<String> {
             let text = std::fs::read_to_string(&self.log).unwrap_or_default();
             let _ = std::fs::remove_file(&self.log);
             text.lines().map(|l| l.trim().to_owned()).collect()
         }
     }
 
-    fn docker_runner() -> Runner {
+    pub(crate) fn docker_runner() -> Runner {
         Runner::Docker(Docker {
             image: "alpine:3.23".into(),
             worker_scope: "w1".into(),
@@ -1093,6 +1111,62 @@ exit 0
             options: vec![],
             memory: None,
         })
+    }
+
+    #[test]
+    fn env_file_eligibility_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+        for (k, v) in [
+            ("TOKEN", "s3cret"),
+            ("EMPTY_VAL", ""),
+            ("LEAD_SPACE", " value"),
+        ] {
+            assert!(can_use_env_file(k, v), "expected env-file for {k:?}={v:?}");
+        }
+        for (k, v) in [
+            ("", "v"),
+            ("#COMMENT", "v"),
+            ("BAD=KEY", "v"),
+            ("BAD\nKEY", "v"),
+            ("BAD\rKEY", "v"),
+            (" LEAD", "v"),
+            ("TRAIL ", "v"),
+            ("LF", "a\nb"),
+            ("CR", "a\rb"),
+            ("SPACE", "val "),
+            ("TAB", "val\t"),
+        ] {
+            assert!(!can_use_env_file(k, v), "expected fallback for {k:?}={v:?}");
+        }
+
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let all_fallback = BTreeMap::from([
+            ("CR".into(), "a\rb".into()),
+            ("TRAIL_WS".into(), "secret ".into()),
+            ("#HASH".into(), "1".into()),
+            ("BAD=KEY".into(), "2".into()),
+        ]);
+        let job = Job {
+            name: "m",
+            dir: &dir,
+            log_dir: &dir,
+            log_file: &dir,
+            env: &all_fallback,
+        };
+        let Runner::Docker(d) = docker_runner() else {
+            return Err("expected docker runner".into());
+        };
+        let cmd = Runner::Docker(d).command("sh", &[], job)?;
+        assert!(cmd.env_file_path().is_none());
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.contains(&"--env-file".to_owned()));
+        for expected in ["CR=a\rb", "TRAIL_WS=secret ", "#HASH=1", "BAD=KEY=2"] {
+            assert!(args.contains(&expected.to_owned()), "missing {expected}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1136,18 +1210,24 @@ exit 0
     #[tokio::test]
     async fn stop_falls_back_to_rm_on_timeout() -> Result<(), Box<dyn std::error::Error>> {
         let fake = FakeDocker::new()?;
+        let status = tokio::process::Command::new(&fake.bin)
+            .arg("warmup")
+            .status()
+            .await?;
+        assert!(status.success());
         fake.flag("hang_stop")?;
         let runner = docker_runner();
         let pgid = AtomicU32::new(0);
         let timeouts = DockerTimeouts {
-            cmd: Duration::from_millis(120),
+            cmd: Duration::from_secs(1),
             finish_deadline: Duration::from_millis(500),
             poll: Duration::from_millis(10),
         };
 
         let start = std::time::Instant::now();
         runner.stop_with("m", &pgid, &fake.bin, timeouts).await;
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(fake.state.join("stop_started").exists());
         assert_eq!(fake.take_calls(), vec!["stop", "rm"]);
         Ok(())
     }
@@ -1206,10 +1286,11 @@ exit 0
         let runner = docker_runner();
         let cancel = tokio_util::sync::CancellationToken::new();
         let trigger = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        let ready = async {
+            fake.wait_flag("prepare_started").await?;
             trigger.cancel();
-        });
+            Ok::<(), &'static str>(())
+        };
 
         let timeouts = DockerTimeouts {
             cmd: Duration::from_secs(5),
@@ -1217,11 +1298,13 @@ exit 0
             poll: Duration::from_millis(10),
         };
         let start = std::time::Instant::now();
-        let res =
-            crate::provider::prepare_cancellable_with(&runner, "m", &cancel, &fake.bin, timeouts)
-                .await;
+        let (res, ready_res) = tokio::join!(
+            crate::provider::prepare_cancellable_with(&runner, "m", &cancel, &fake.bin, timeouts),
+            ready,
+        );
+        ready_res?;
         assert!(matches!(res, Err(ProviderError::Terminated)), "{res:?}");
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(fake.take_calls(), vec!["ps"]);
         Ok(())
     }

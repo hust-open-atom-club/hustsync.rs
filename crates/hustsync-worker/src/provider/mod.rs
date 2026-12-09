@@ -421,24 +421,37 @@ impl Drop for PgidGuard<'_> {
     }
 }
 
-async fn finish_after_cancel_logged(common: &CommonProviderConfig) {
-    if let Err(finish_err) = common.runner.finish_after_cancel(&common.name).await {
+async fn finish_after_cancel_logged_with(
+    common: &CommonProviderConfig,
+    docker_bin: &Path,
+    timeouts: runner::DockerTimeouts,
+) {
+    if let Err(finish_err) = common
+        .runner
+        .finish_with(&common.name, docker_bin, timeouts, true)
+        .await
+    {
         tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
     }
 }
 
-async fn stop_and_reap_child(
+async fn stop_and_reap_child_with(
     child: &mut tokio::process::Child,
     err: ProviderError,
     pgid: &AtomicU32,
     common: &CommonProviderConfig,
+    docker_bin: &Path,
+    timeouts: runner::DockerTimeouts,
 ) -> ProviderError {
     tracing::warn!("{}: {err}", common.name);
-    common.stop(pgid).await;
+    common
+        .runner
+        .stop_with(&common.name, pgid, docker_bin, timeouts)
+        .await;
     let _ = child.start_kill();
     let _ = child.wait().await;
     pgid.store(0, Ordering::Release);
-    finish_after_cancel_logged(common).await;
+    finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
     err
 }
 
@@ -450,28 +463,68 @@ pub(crate) async fn run_child_with_cancellation(
     pgid: &AtomicU32,
     common: &CommonProviderConfig,
 ) -> Result<std::process::ExitStatus, ProviderError> {
+    let docker_bin = if matches!(common.runner, runner::Runner::Docker(_)) {
+        runner::resolve_docker_bin()
+    } else {
+        std::path::PathBuf::new()
+    };
+    run_child_with_cancellation_with(
+        child,
+        timeout,
+        cancel,
+        pgid,
+        common,
+        &docker_bin,
+        runner::DEFAULT_DOCKER_TIMEOUTS,
+    )
+    .await
+}
+
+async fn handle_child_exit_with(
+    res: std::io::Result<std::process::ExitStatus>,
+    cancel: &CancellationToken,
+    pgid: &AtomicU32,
+    common: &CommonProviderConfig,
+    docker_bin: &Path,
+    timeouts: runner::DockerTimeouts,
+) -> Result<std::process::ExitStatus, ProviderError> {
+    pgid.store(0, Ordering::Release);
+    if cancel.is_cancelled() {
+        finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
+        return Err(ProviderError::Terminated);
+    }
+    common
+        .runner
+        .finish_with(&common.name, docker_bin, timeouts, false)
+        .await?;
+    res.map_err(ProviderError::Io)
+}
+
+pub(crate) async fn run_child_with_cancellation_with(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    pgid: &AtomicU32,
+    common: &CommonProviderConfig,
+    docker_bin: &Path,
+    timeouts: runner::DockerTimeouts,
+) -> Result<std::process::ExitStatus, ProviderError> {
     let limit = async {
         if timeout.is_zero() {
             std::future::pending().await
         } else {
-            tokio::time::sleep(timeout).await;
+            tokio::time::sleep(timeout).await
         }
     };
     let err = tokio::select! {
         biased;
         () = cancel.cancelled() => ProviderError::Terminated,
         res = child.wait() => {
-            pgid.store(0, Ordering::Release);
-            if cancel.is_cancelled() {
-                finish_after_cancel_logged(common).await;
-                return Err(ProviderError::Terminated);
-            }
-            common.runner.finish(&common.name).await?;
-            return res.map_err(ProviderError::Io);
+            return handle_child_exit_with(res, cancel, pgid, common, docker_bin, timeouts).await;
         }
         () = limit => ProviderError::Timeout(timeout),
     };
-    Err(stop_and_reap_child(child, err, pgid, common).await)
+    Err(stop_and_reap_child_with(child, err, pgid, common, docker_bin, timeouts).await)
 }
 
 /// Execution context passed into every `run()` call.
@@ -764,5 +817,133 @@ pub fn build_provider(
         _ => Err(ProviderError::Config(format!(
             "unknown provider type `{p_type}`"
         ))),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use runner::DockerTimeouts;
+    use runner::tests::{FakeDocker, docker_runner};
+
+    fn docker_common(name: &str) -> CommonProviderConfig {
+        CommonProviderConfig {
+            name: name.to_string(),
+            upstream_url: "https://example.invalid/".to_string(),
+            log_dir: "/tmp".to_string(),
+            log_file: "/tmp/test.log".to_string(),
+            working_dir: "/tmp".to_string(),
+            interval: Duration::from_secs(60),
+            retry: 1,
+            timeout: Duration::from_secs(5),
+            is_master: true,
+            env: HashMap::new(),
+            success_exit_codes: Vec::new(),
+            runner: docker_runner(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_child_with_cancellation_stops_and_finishes_docker_on_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeDocker::new()?;
+        fake.flag("active")?;
+        let common = docker_common("m");
+        let pgid = AtomicU32::new(0);
+        let cancel = CancellationToken::new();
+        let timeouts = DockerTimeouts {
+            cmd: Duration::from_secs(5),
+            finish_deadline: Duration::from_secs(5),
+            poll: Duration::from_millis(10),
+        };
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        cancel.cancel();
+        let res = run_child_with_cancellation_with(
+            &mut child,
+            Duration::from_secs(5),
+            &cancel,
+            &pgid,
+            &common,
+            &fake.bin,
+            timeouts,
+        )
+        .await;
+        assert!(matches!(res, Err(ProviderError::Terminated)), "{res:?}");
+        assert_eq!(pgid.load(Ordering::Acquire), 0);
+        let calls = fake.take_calls();
+        assert_eq!(calls.first().map(String::as_str), Some("stop"));
+        assert!(calls.iter().any(|c| c == "ps"));
+        assert_eq!(calls.last().map(String::as_str), Some("rm"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_child_with_cancellation_stops_and_finishes_docker_on_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeDocker::new()?;
+        fake.flag("active")?;
+        let common = docker_common("m");
+        let pgid = AtomicU32::new(0);
+        let cancel = CancellationToken::new();
+        let timeouts = DockerTimeouts {
+            cmd: Duration::from_secs(5),
+            finish_deadline: Duration::from_secs(5),
+            poll: Duration::from_millis(10),
+        };
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        let res = run_child_with_cancellation_with(
+            &mut child,
+            Duration::from_millis(40),
+            &cancel,
+            &pgid,
+            &common,
+            &fake.bin,
+            timeouts,
+        )
+        .await;
+        assert!(matches!(res, Err(ProviderError::Timeout(_))), "{res:?}");
+        assert_eq!(pgid.load(Ordering::Acquire), 0);
+        let calls = fake.take_calls();
+        assert_eq!(calls.first().map(String::as_str), Some("stop"));
+        assert!(calls.iter().any(|c| c == "ps"));
+        assert_eq!(calls.last().map(String::as_str), Some("rm"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_child_exit_forces_rm_when_cancelled() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fake = FakeDocker::new()?;
+        fake.flag("active")?;
+        let common = docker_common("m");
+        let pgid = AtomicU32::new(42);
+        let cancel = CancellationToken::new();
+        let timeouts = DockerTimeouts {
+            cmd: Duration::from_secs(5),
+            finish_deadline: Duration::from_secs(5),
+            poll: Duration::from_millis(10),
+        };
+
+        let status = tokio::process::Command::new("true").status().await?;
+        cancel.cancel();
+        let res =
+            handle_child_exit_with(Ok(status), &cancel, &pgid, &common, &fake.bin, timeouts).await;
+        assert!(matches!(res, Err(ProviderError::Terminated)), "{res:?}");
+        assert_eq!(pgid.load(Ordering::Acquire), 0);
+        let calls = fake.take_calls();
+        assert_eq!(calls.first().map(String::as_str), Some("ps"));
+        assert_eq!(calls.last().map(String::as_str), Some("rm"));
+        assert!(!calls.iter().any(|c| c == "stop"));
+        Ok(())
     }
 }
