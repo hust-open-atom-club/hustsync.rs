@@ -1,6 +1,6 @@
 //! `exec_on_success` / `exec_on_failure` hook.
 //!
-//! Runs each configured command through the platform shell (`sh -c`, or `cmd /C` on Windows) with a standardised
+//! Runs each configured command through the platform shell (`sh -c`, or `cmd /D /S /C` on Windows) with a standardised
 //! env block using canonical `HUSTSYNC_*` variables plus legacy
 //! `TUNASYNC_*` aliases with the same values. Non-zero exit from one
 //! command is logged but does not abort the list; the next command still runs.
@@ -66,7 +66,7 @@ impl ExecPostHook {
         }
         let env = build_env(ctx, phase);
         for cmd in cmds {
-            let mut child = match spawn_shell(cmd, &env) {
+            let (mut child, job) = match spawn_shell(cmd, &env) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(
@@ -78,6 +78,8 @@ impl ExecPostHook {
                     continue;
                 }
             };
+            #[cfg(not(windows))]
+            let _ = &job;
             match timeout(budget, child.wait()).await {
                 Ok(Ok(status)) if status.success() => {}
                 Ok(Ok(status)) => {
@@ -103,51 +105,92 @@ impl ExecPostHook {
                         cmd,
                         budget
                     );
-                    kill_hook_child(&mut child).await;
+                    kill_hook_child(&mut child, job.as_ref()).await;
                 }
             }
         }
     }
 }
 
-fn spawn_shell(cmd: &str, env: &[(String, String)]) -> std::io::Result<tokio::process::Child> {
+#[cfg(windows)]
+type HookJob = crate::cgroup::KillOnDropJob;
+#[cfg(not(windows))]
+type HookJob = ();
+
+fn spawn_shell(
+    cmd: &str,
+    env: &[(String, String)],
+) -> std::io::Result<(tokio::process::Child, Option<HookJob>)> {
     #[cfg(windows)]
-    let mut child = {
+    let mut c = {
         let mut c = Command::new("cmd");
         // `/D` skips AutoRun; `/S /C` with an outer quote pair preserves inner quotes in `cmd`.
         c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd}\""));
+        c.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
         c
     };
     #[cfg(not(windows))]
-    let mut child = {
+    let mut c = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(cmd);
         #[cfg(unix)]
         c.process_group(0);
         c
     };
-    child.kill_on_drop(true);
+    c.kill_on_drop(true);
     for (k, v) in env {
-        child.env(k, v);
+        c.env(k, v);
     }
-    child.spawn()
+    #[cfg(windows)]
+    let mut child = c.spawn()?;
+    #[cfg(not(windows))]
+    let child = c.spawn()?;
+    #[cfg(windows)]
+    let job = {
+        let job = crate::cgroup::KillOnDropJob::new()?;
+        if let Err(e) = job.assign(&child) {
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        if let Some(pid) = child.id()
+            && let Err(e) = crate::cgroup::resume_process(pid)
+        {
+            let _ = job.terminate();
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        Some(job)
+    };
+    #[cfg(not(windows))]
+    let job: Option<HookJob> = None;
+    Ok((child, job))
 }
 
-async fn kill_hook_child(child: &mut tokio::process::Child) {
+async fn kill_hook_child(child: &mut tokio::process::Child, job: Option<&HookJob>) {
     #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        crate::provider::runner::kill_process_tree(pid, TASKKILL_TIMEOUT).await;
-    }
-    #[cfg(unix)]
-    if let Some(pid) = child.id()
-        && let Ok(pgid) = i32::try_from(pid)
     {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(-pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        let killed = job.is_some_and(crate::cgroup::KillOnDropJob::terminate);
+        if !killed {
+            if let Some(pid) = child.id() {
+                crate::provider::runner::kill_process_tree(pid, TASKKILL_TIMEOUT).await;
+            }
+            let _ = child.start_kill();
+        }
     }
-    let _ = child.start_kill();
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        #[cfg(unix)]
+        if let Some(pid) = child.id()
+            && let Ok(pgid) = i32::try_from(pid)
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let _ = child.start_kill();
+    }
     let _ = child.wait().await;
 }
 

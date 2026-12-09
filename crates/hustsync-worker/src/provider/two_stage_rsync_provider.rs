@@ -97,7 +97,9 @@ pub struct TwoStageRsyncProvider {
 
 impl TwoStageRsyncProvider {
     pub fn new(mut config: TwoStageRsyncProviderConfig) -> Result<Self, ProviderError> {
-        if !config.common.upstream_url.ends_with('/') {
+        let has_sep = config.common.upstream_url.ends_with('/')
+            || (cfg!(windows) && config.common.upstream_url.ends_with('\\'));
+        if !has_sep {
             return Err(ProviderError::Config(
                 "rsync upstream URL should end with /".into(),
             ));
@@ -216,16 +218,22 @@ impl TwoStageRsyncProvider {
 
         let common = &self.config.common;
         let total_timeout = common.timeout;
-        if let Some(d) = deadline {
+        let prep_res = if let Some(d) = deadline {
             let rem = d.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return Err(ProviderError::Timeout(total_timeout));
+                Err(ProviderError::Timeout(total_timeout))
+            } else {
+                tokio::time::timeout(rem, prepare_cancellable(common, run_cancel))
+                    .await
+                    .map_err(|_| ProviderError::Timeout(total_timeout))
+                    .and_then(|r| r)
             }
-            tokio::time::timeout(rem, prepare_cancellable(common, run_cancel))
-                .await
-                .map_err(|_| ProviderError::Timeout(total_timeout))??;
         } else {
-            prepare_cancellable(common, run_cancel).await?;
+            prepare_cancellable(common, run_cancel).await
+        };
+        if let Err(err) = prep_res {
+            self.running_pgid.store(0, Ordering::Release);
+            return Err(err);
         }
         let env = rsync_env(
             common,
@@ -234,14 +242,21 @@ impl TwoStageRsyncProvider {
             effective_log_file,
             &ctx.env,
         );
-        let mut cmd = command_cancellable(
+        let mut cmd = match command_cancellable(
             common,
             &self.config.command,
             &args,
             common.job(effective_log_file, &env),
             run_cancel,
         )
-        .await?;
+        .await
+        {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.running_pgid.store(0, Ordering::Release);
+                return Err(err);
+            }
+        };
         cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
@@ -263,7 +278,13 @@ impl TwoStageRsyncProvider {
             stage
         );
 
-        let mut spawned_child = super::spawn_checked(&mut cmd, run_cancel, common).await?;
+        let mut spawned_child = match super::spawn_checked(&mut cmd, run_cancel, common).await {
+            Ok(child) => child,
+            Err(err) => {
+                self.running_pgid.store(0, Ordering::Release);
+                return Err(err);
+            }
+        };
 
         if let Some(pid) = spawned_child.id() {
             self.running_pgid.store(pid, Ordering::Release);

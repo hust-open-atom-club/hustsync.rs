@@ -1862,12 +1862,15 @@ mod tests {
         assert_eq!(super::worker_name(&make(Some(" w1 "))), " w1 ");
         assert_eq!(super::worker_name(&make(Some("   "))), "   ");
 
-        let prefixes: std::collections::HashSet<_> =
-            ["default_worker", "default", "w1", " w1 ", "   "]
-                .into_iter()
-                .map(crate::cgroup::worker_prefix)
-                .collect();
-        assert_eq!(prefixes.len(), 5);
+        #[cfg(target_os = "linux")]
+        {
+            let prefixes: std::collections::HashSet<_> =
+                ["default_worker", "default", "w1", " w1 ", "   "]
+                    .into_iter()
+                    .map(crate::cgroup::worker_prefix)
+                    .collect();
+            assert_eq!(prefixes.len(), 5);
+        }
     }
 
     #[tokio::test]
