@@ -1,5 +1,7 @@
 //! Starts and stops provider commands, on the host or inside a container.
 
+#[cfg(windows)]
+use std::process::Stdio;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -214,7 +216,7 @@ impl Runner {
             .await;
     }
 
-    #[cfg_attr(not(unix), allow(unused_variables))]
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
     pub(crate) async fn stop_with(
         &self,
         name: &str,
@@ -237,6 +239,8 @@ impl Runner {
         }
         #[cfg(unix)]
         super::terminate_pgid(pgid, name).await;
+        #[cfg(windows)]
+        kill_tree(pgid, timeouts.cmd).await;
     }
 
     /// Cleans up after the child exits: waits for `--rm` on Docker, or kills leftovers and checks OOM on cgroup.
@@ -610,6 +614,43 @@ fn docker_bin_cmd<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(bin: &Path, args: 
     let mut cmd = Command::new(bin);
     cmd.args(args).kill_on_drop(true);
     cmd
+}
+
+#[cfg(windows)]
+async fn kill_tree(pid: &AtomicU32, deadline: Duration) {
+    let pid = pid.load(std::sync::atomic::Ordering::Acquire);
+    kill_process_tree(pid, deadline).await;
+}
+
+/// Ends `pid` and its descendants with `taskkill /T /F`, timing out after `deadline`.
+#[cfg(windows)]
+pub(crate) async fn kill_process_tree(pid: u32, deadline: Duration) {
+    kill_process_tree_with(Path::new("taskkill"), pid, deadline).await;
+}
+
+#[cfg(windows)]
+async fn kill_process_tree_with(taskkill_bin: &Path, pid: u32, deadline: Duration) {
+    if pid == 0 || pid == u32::MAX {
+        return;
+    }
+    let mut cmd = Command::new(taskkill_bin);
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!("taskkill spawn for pid {pid} failed: {err}");
+            return;
+        }
+    };
+    if tokio::time::timeout(deadline, child.wait()).await.is_err() {
+        tracing::warn!("taskkill timed out after {deadline:?} for pid {pid}; killing");
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
 }
 
 #[cfg(test)]
@@ -1347,6 +1388,19 @@ exit 0
         assert!(matches!(res, Err(ProviderError::Terminated)), "{res:?}");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(fake.take_calls(), vec!["ps"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn kill_process_tree_bounds_stalled_taskkill() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let stub = dir.path().join("fake-taskkill.cmd");
+        std::fs::write(&stub, "@echo off\r\n:loop\r\ngoto loop\r\n")?;
+
+        let start = std::time::Instant::now();
+        kill_process_tree_with(&stub, 12345, Duration::from_millis(150)).await;
+        assert!(start.elapsed() < Duration::from_secs(3));
         Ok(())
     }
 }
