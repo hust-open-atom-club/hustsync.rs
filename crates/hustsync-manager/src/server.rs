@@ -146,6 +146,15 @@ impl Manager {
                 Duration::from_secs(10),
             ));
 
+        #[cfg(feature = "push")]
+        struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+        #[cfg(feature = "push")]
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.iter().for_each(tokio::task::JoinHandle::abort);
+            }
+        }
+
         let is_tls =
             !self.config.server.ssl_cert.is_empty() && !self.config.server.ssl_key.is_empty();
 
@@ -153,6 +162,8 @@ impl Manager {
             let listener = tokio::net::TcpListener::bind(&socket_addr)
                 .await
                 .map_err(|e| ManagerError::Bind(e.to_string()))?;
+            #[cfg(feature = "push")]
+            let _pushes = AbortOnDrop(crate::metrics::push(&self));
             tracing::info!("Manager (HTTP) listening on {}", addr);
             axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown)
@@ -165,6 +176,8 @@ impl Manager {
             )
             .await
             .map_err(|e| ManagerError::Tls(e.to_string()))?;
+            #[cfg(feature = "push")]
+            let _pushes = AbortOnDrop(crate::metrics::push(&self));
 
             tracing::info!("Manager (HTTPS) listening on {}", addr);
             let handle = axum_server::Handle::new();
