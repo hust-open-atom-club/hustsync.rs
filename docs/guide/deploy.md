@@ -27,7 +27,7 @@ install -m 644 docs/example/manager.conf docs/example/worker.conf /etc/hustsync/
 install -m 644 deploy/systemd/hustsync-*.service /etc/systemd/system/
 ```
 
-Edit `/etc/hustsync/worker.conf` before starting the service: set a non-empty `[global] name` and `[[mirrors]] name` (the example leaves them empty, which the manager rejects on registration and status updates), and replace the placeholder `upstream` (must end with `/` for `rsync`), `mirror_dir`, and `log_dir` with real paths owned by `hustsync`. Then enable both units:
+Edit `/etc/hustsync/worker.conf` before starting the service: set a non-empty `[global] name` and `[[mirrors]] name` (the example leaves them empty; empty mirror names are rejected by the manager, empty `[global] name` breaks per-worker status/control routes, and an empty rsync `upstream` is rejected at startup), set a real `upstream` (must end with `/` for `rsync`), and verify `mirror_dir` and `log_dir` (which default to `/srv/mirror` and `/var/log/hustsync` in the example) point to paths owned by `hustsync`. Then enable both units:
 
 ```bash
 systemctl enable --now hustsync-manager hustsync-worker
