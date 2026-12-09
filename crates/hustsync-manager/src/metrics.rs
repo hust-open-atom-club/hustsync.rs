@@ -1,8 +1,7 @@
-//! Prometheus metrics: sync counters kept in memory, gauges rebuilt from the database per scrape.
+//! Metrics in groups: sync counters live in memory, the rest is read from the database when asked for.
 
 use std::{
     collections::{HashMap, HashSet},
-    error::Error,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -11,25 +10,21 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::State,
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-};
 use hustsync_internal::{
+    metrics::{
+        self, Board, Families, Res,
+        prometheus::{
+            GaugeVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, core::Collector,
+            proto::MetricFamily,
+        },
+    },
     msg::{MirrorStatus, WorkerStatus},
     status::SyncStatus,
-};
-use prometheus::{
-    GaugeVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TEXT_FORMAT, TextEncoder,
-    core::Collector,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::Manager;
-
-type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const MIRROR: [&str; 2] = ["mirror", "worker"];
 
@@ -43,9 +38,30 @@ const MAX_PROBE_ADDRS: usize = 4;
 /// Overall budget per worker probe; a scrape stays well inside the router's 10 s request timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Counters and last completed durations that live as long as the manager.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Group {
+    Mirrors,
+    Workers,
+    Syncs,
+    Process,
+}
+
+impl metrics::Group for Group {
+    const ALL: &'static [Self] = &[Self::Mirrors, Self::Workers, Self::Syncs, Self::Process];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mirrors => "mirrors",
+            Self::Workers => "workers",
+            Self::Syncs => "syncs",
+            Self::Process => "process",
+        }
+    }
+}
+
+/// Counters and last completed durations that live as long as the manager, plus group caches.
 pub struct Metrics {
-    reg: Registry,
+    board: Board<Group>,
     syncs: IntCounterVec,
     last_durations: Mutex<HashMap<(String, String), f64>>,
     known: Mutex<HashSet<(String, String)>>,
@@ -53,18 +69,17 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn new() -> prometheus::Result<Self> {
-        let reg = Registry::new();
-        let syncs = add(
-            &reg,
-            IntCounterVec::new(
+    pub fn new(table: Option<&toml::Table>) -> Result<Self, String> {
+        let cfg = table.map(metrics::MetricsConfig::parse).transpose()?;
+        let cfg = cfg.as_ref();
+        let bad = |e: metrics::prometheus::Error| e.to_string();
+        Ok(Self {
+            board: Board::new(cfg)?,
+            syncs: IntCounterVec::new(
                 Opts::new("hustsync_syncs_total", "Finished sync attempts by result."),
                 &["mirror", "worker", "result"],
-            )?,
-        )?;
-        Ok(Self {
-            reg,
-            syncs,
+            )
+            .map_err(bad)?,
             last_durations: Mutex::new(HashMap::new()),
             known: Mutex::new(HashSet::new()),
             series_cap_warned: AtomicBool::new(false),
@@ -104,24 +119,69 @@ impl Metrics {
     }
 }
 
-/// `GET /metrics` in the Prometheus text format.
-pub async fn serve(State(mgr): State<Arc<Manager>>) -> Response {
-    match encode(&mgr).await {
-        Ok(body) => ([(header::CONTENT_TYPE, TEXT_FORMAT)], body).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+/// The group, from the cache when it is fresh.
+pub async fn gather(mgr: &Manager, g: Group) -> Res<Families> {
+    let m = &mgr.metrics;
+    m.board
+        .get(g, || async move {
+            match g {
+                Group::Mirrors => mirrors(mgr),
+                Group::Workers => workers(mgr).await,
+                Group::Syncs => Ok(m.syncs.collect()),
+                Group::Process => metrics::process(),
+            }
+        })
+        .await
+}
+
+#[cfg(feature = "p8s")]
+pub mod serve {
+    //! `GET /metrics`, `/metrics/all` and `/metrics/<group>` in the p8s text format.
+
+    use std::sync::Arc;
+
+    use axum::{
+        extract::{Path, State},
+        http::{StatusCode, header},
+        response::{IntoResponse, Response},
+    };
+    use hustsync_internal::metrics::{self, Families, Group as _, Res};
+
+    use super::{Group, gather};
+    use crate::Manager;
+
+    pub async fn all(State(mgr): State<Arc<Manager>>) -> Response {
+        reply(gather_all(&mgr).await)
+    }
+
+    pub async fn one(State(mgr): State<Arc<Manager>>, Path(name): Path<String>) -> Response {
+        if name == "all" {
+            return reply(gather_all(&mgr).await);
+        }
+        let Some(g) = Group::parse(&name) else {
+            return (StatusCode::NOT_FOUND, metrics::unknown::<Group>(&name)).into_response();
+        };
+        reply(gather(&mgr, g).await.map(|f| vec![f]))
+    }
+
+    async fn gather_all(mgr: &Manager) -> Res<Vec<Families>> {
+        let mut out = Vec::new();
+        for &g in Group::ALL {
+            out.push(gather(mgr, g).await?);
+        }
+        Ok(out)
+    }
+
+    fn reply(groups: Res<Vec<Families>>) -> Response {
+        match groups.and_then(|g| metrics::text(&g)) {
+            Ok(body) => ([(header::CONTENT_TYPE, metrics::TEXT)], body).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     }
 }
 
-async fn encode(mgr: &Manager) -> Res<String> {
-    let mut all = mgr.metrics.reg.gather();
-    all.extend(snapshot(mgr).await?.gather());
-    Ok(TextEncoder::new().encode_to_string(&all)?)
-}
-
-/// Gauges describing mirrors and workers right now.
-async fn snapshot(mgr: &Manager) -> Res<Registry> {
+fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
     let db = mgr.adapter.as_ref().ok_or("database not initialised")?;
-    let workers = db.list_workers()?;
     let mirrors = db.list_all_mirror_status()?;
     let reg = Registry::new();
 
@@ -154,25 +214,15 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         )?,
     )?;
 
-    let took = add(
+    let took = gauge(
         &reg,
-        GaugeVec::new(
-            Opts::new(
-                "hustsync_mirror_sync_duration_seconds",
-                "Duration of the last finished sync.",
-            ),
-            &MIRROR,
-        )?,
+        "hustsync_mirror_sync_duration_seconds",
+        "Duration of the last finished sync.",
     )?;
-    let fresh = add(
+    let fresh = gauge(
         &reg,
-        IntGaugeVec::new(
-            Opts::new(
-                "hustsync_mirror_last_success_timestamp_seconds",
-                "Unix time of the last successful sync.",
-            ),
-            &MIRROR,
-        )?,
+        "hustsync_mirror_last_success_timestamp_seconds",
+        "Unix time of the last successful sync.",
     )?;
     let cached_durations = mgr
         .metrics
@@ -207,11 +257,18 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         if m.last_update.timestamp() > 0 {
             fresh
                 .with_label_values(&labels)
-                .set(m.last_update.timestamp());
+                .set(m.last_update.timestamp() as f64);
         }
     }
+    Ok(reg.gather())
+}
 
+async fn workers(mgr: &Manager) -> Res<Vec<MetricFamily>> {
+    let db = mgr.adapter.as_ref().ok_or("database not initialised")?;
+    let workers = db.list_workers()?;
     let up = probe(mgr, &workers).await;
+    let reg = Registry::new();
+
     let worker_up = add(
         &reg,
         IntGaugeVec::new(
@@ -234,8 +291,7 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         IntGauge::new("hustsync_workers_online", "Workers answering HTTP.")?,
     )?
     .set(i64::try_from(up.iter().filter(|(_, ok)| *ok).count())?);
-
-    Ok(reg)
+    Ok(reg.gather())
 }
 
 fn parse_safe_worker_url(raw: &str) -> Option<(reqwest::Url, String, u16)> {
@@ -387,7 +443,11 @@ async fn answers(
     false
 }
 
-fn add<C: Collector + Clone + 'static>(reg: &Registry, c: C) -> prometheus::Result<C> {
+fn gauge(reg: &Registry, name: &str, help: &str) -> Res<GaugeVec> {
+    Ok(add(reg, GaugeVec::new(Opts::new(name, help), &MIRROR)?)?)
+}
+
+fn add<C: Collector + Clone + 'static>(reg: &Registry, c: C) -> metrics::prometheus::Result<C> {
     reg.register(Box::new(c.clone()))?;
     Ok(c)
 }
@@ -420,5 +480,26 @@ mod tests {
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn worker_probe_falls_back_across_resolved_addresses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_addr = dead.local_addr()?;
+        drop(dead);
+
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let live_addr = live.local_addr()?;
+        let srv = tokio::spawn(async move {
+            let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+            let _ = axum::serve(live, app).await;
+        });
+
+        let url = reqwest::Url::parse(&format!("http://worker.invalid:{}/", live_addr.port()))?;
+        let ok = super::answers(url, "worker.invalid", vec![dead_addr, live_addr], None).await;
+        srv.abort();
+        assert!(ok);
+        Ok(())
     }
 }
