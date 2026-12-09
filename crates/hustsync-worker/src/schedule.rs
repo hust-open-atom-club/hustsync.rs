@@ -163,6 +163,7 @@ mod tests {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: Duration::from_secs(60),
             cron: None,
+            is_daemon: false,
         }
     }
 

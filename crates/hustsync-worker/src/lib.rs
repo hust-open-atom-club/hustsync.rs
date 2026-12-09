@@ -216,6 +216,37 @@ pub struct Worker {
     pub http_client: Option<Client>,
 }
 
+async fn requeue_if_needed(
+    msg: &JobMessage,
+    jobs_handle: &RwLock<HashMap<String, MirrorJob>>,
+    schedule_queue: &Mutex<ScheduleQueue>,
+) {
+    if !msg.schedule {
+        return;
+    }
+    let jobs = jobs_handle.read().await;
+    if let Some(job) = jobs.get(&msg.name)
+        && !matches!(
+            job.state(),
+            job::STATE_PAUSED | job::STATE_DISABLED | job::STATE_HALTING
+        )
+        && let Some(next) = job.next_run(Utc::now())
+    {
+        schedule_queue.lock().await.add_job(next, job.clone());
+    }
+}
+
+fn initial_schedule_time(
+    job: &MirrorJob,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    if job.is_daemon || job.cron.is_none() {
+        Some(now)
+    } else {
+        job.next_run(now)
+    }
+}
+
 impl Worker {
     /// Builds the worker; fails when `[cgroup]` is enabled but unusable.
     pub fn new(mut cfg: WorkerConfig) -> std::io::Result<Self> {
@@ -480,12 +511,17 @@ impl Worker {
                     }
                     _ => {
                         job.set_state(crate::job::STATE_NONE);
-                        let base = if job.cron.is_some() {
-                            s.last_update.max(Utc::now())
+                        let next = if job.is_daemon {
+                            Some(Utc::now())
                         } else {
-                            s.last_update
+                            let base = if job.cron.is_some() {
+                                s.last_update.max(Utc::now())
+                            } else {
+                                s.last_update
+                            };
+                            job.next_run(base)
                         };
-                        if let Some(next) = job.next_run(base) {
+                        if let Some(next) = next {
                             queue.add_job(next, job.clone());
                         }
                     }
@@ -493,15 +529,10 @@ impl Worker {
             }
         }
         for (name, _) in unset {
-            if let Some(job) = jobs.get(&name) {
-                let next = if job.cron.is_some() {
-                    job.next_run(Utc::now())
-                } else {
-                    Some(Utc::now())
-                };
-                if let Some(next) = next {
-                    queue.add_job(next, job.clone());
-                }
+            if let Some(job) = jobs.get(&name)
+                && let Some(next) = initial_schedule_time(job, Utc::now())
+            {
+                queue.add_job(next, job.clone());
             }
         }
 
@@ -676,6 +707,7 @@ impl Worker {
                 };
                 let Some(msg) = msg else { break };
                 let (Some(client), Some(manager_cfg)) = (&http_client, &cfg.manager) else {
+                    requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
                     continue;
                 };
 
@@ -732,14 +764,7 @@ impl Worker {
                     tracing::error!("Failed to push status for {} to any manager", msg.name);
                 }
 
-                if msg.schedule {
-                    let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name)
-                        && let Some(next) = job.next_run(Utc::now())
-                    {
-                        schedule_queue.lock().await.add_job(next, job.clone());
-                    }
-                }
+                requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
 
                 // Push updated schedule snapshot. Extract jobs first, drop lock before
                 // the network calls to avoid holding the mutex across await points.
@@ -893,12 +918,7 @@ impl Worker {
                 crate::job::STATE_NONE
             };
             job.set_state(resolved);
-            let next = if job.cron.is_some() {
-                job.next_run(chrono::Utc::now())
-            } else {
-                Some(chrono::Utc::now())
-            };
-            if let Some(next) = next {
+            if let Some(next) = initial_schedule_time(&job, chrono::Utc::now()) {
                 self.schedule_queue.lock().await.add_job(next, job.clone());
             }
         }
@@ -1115,6 +1135,7 @@ mod tests {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: tokio::time::Duration::from_secs(60),
             cron: None,
+            is_daemon: false,
         };
         (job, rx)
     }
@@ -1717,6 +1738,77 @@ mod tests {
             .filter(|n| n.starts_with("m_") && n.ends_with(".log"))
             .count();
         assert_eq!(kept, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_job_ignores_cron_on_initial_and_reload_schedule()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let mirror_dir = tmp.path().join("mirrors");
+        let log_dir = tmp.path().join("logs");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&mirror_dir)?;
+        std::fs::create_dir_all(&log_dir)?;
+        std::fs::create_dir_all(&src_dir)?;
+
+        let cron: hustsync_config_parser::Cron = "0 0 1 1 *".parse()?;
+        let now = chrono::Utc::now();
+        let next_cron = cron
+            .find_next_occurrence(&now.with_timezone(&chrono::Local), false)?
+            .to_utc();
+        assert!(next_cron - now > chrono::TimeDelta::hours(12));
+
+        let m_cfg = MirrorConfig {
+            name: Some("edge".into()),
+            provider: Some("lsyncd".into()),
+            upstream: Some(src_dir.to_string_lossy().into_owned()),
+            mirror_dir: Some(mirror_dir.to_string_lossy().into_owned()),
+            log_dir: Some(log_dir.to_string_lossy().into_owned()),
+            cron: Some(cron.clone()),
+            ..MirrorConfig::default()
+        };
+
+        let w_cfg = WorkerConfig {
+            global: Some(WorkerGlobalConfig {
+                name: Some("resident-cron-test".into()),
+                mirror_dir: Some(mirror_dir.to_string_lossy().into_owned()),
+                log_dir: Some(log_dir.to_string_lossy().into_owned()),
+                ..WorkerGlobalConfig::default()
+            }),
+            ..WorkerConfig::default()
+        };
+
+        let worker = Worker::new(w_cfg)?;
+        let (mut daemon_job, _rx) = make_mirror_job("initial");
+        daemon_job.cron = Some(cron);
+        daemon_job.is_daemon = true;
+        worker
+            .jobs
+            .write()
+            .await
+            .insert("initial".into(), daemon_job);
+
+        worker.bootstrap_queue(Vec::new()).await;
+        assert!(
+            worker
+                .spawn_mirror_from_cfg("edge", &m_cfg, crate::job::STATE_NONE)
+                .await
+        );
+
+        let jobs = worker.schedule_queue.lock().await.get_jobs();
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::seconds(10);
+        for name in ["initial", "edge"] {
+            let scheduled = jobs
+                .iter()
+                .find(|info| info.job_name == name)
+                .ok_or_else(|| format!("missing scheduled job {name}"))?;
+            assert!(
+                scheduled.next_scheduled <= deadline,
+                "{name} waited for cron {} instead of running now",
+                scheduled.next_scheduled
+            );
+        }
         Ok(())
     }
 }

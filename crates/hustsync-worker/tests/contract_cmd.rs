@@ -47,6 +47,7 @@ mod contract_cmd {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: tokio::time::Duration::from_secs(3600),
             cron: None,
+            is_daemon: false,
         };
         (job, rx)
     }
