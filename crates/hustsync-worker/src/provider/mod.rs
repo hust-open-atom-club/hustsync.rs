@@ -354,6 +354,92 @@ pub(crate) fn rsync_env(
         .collect()
 }
 
+/// A local path as rsync takes it; on Windows `C:\x` would read as host `C`.
+pub(crate) fn rsync_path(command: &str, p: &str) -> String {
+    if cfg!(windows) {
+        cygpath_with_prefix(&cygdrive_prefix(command), p)
+    } else {
+        p.to_owned()
+    }
+}
+
+/// Rewrite `C:\x` to `<prefix>/c/x` and `\\host\share` to `//host/share`.
+fn cygpath_with_prefix(prefix: &str, p: &str) -> String {
+    match p.as_bytes() {
+        [d, b':', rest @ ..]
+            if d.is_ascii_alphabetic() && matches!(rest, [] | [b'/' | b'\\', ..]) =>
+        {
+            format!(
+                "{}/{}{}",
+                prefix.trim_end_matches('/'),
+                char::from(d.to_ascii_lowercase()),
+                p[2..].replace('\\', "/")
+            )
+        }
+        [b'\\', b'\\', ..] => p.replace('\\', "/"),
+        _ => p.to_owned(),
+    }
+}
+
+fn parse_fstab_cygdrive(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if let (Some(_), Some(mount), Some("cygdrive")) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            return Some(mount.trim_end_matches('/').to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_command_dir(command: &str) -> Option<std::path::PathBuf> {
+    if command.contains('/') || command.contains('\\') {
+        return Path::new(command)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    let paths = std::env::var_os("PATH")?;
+    let has_exe = command
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(command).is_file() || (!has_exe && dir.join(format!("{command}.exe")).is_file())
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Resolve the cygdrive mount prefix from `etc/fstab` or the runtime DLL, avoiding `/proc/cygdrive` (which is a symlink).
+fn cygdrive_prefix(command: &str) -> String {
+    if let Some(bin_dir) = resolve_command_dir(command) {
+        for root in [bin_dir.parent(), bin_dir.parent().and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(content) = std::fs::read_to_string(root.join("etc").join("fstab"))
+                && let Some(prefix) = parse_fstab_cygdrive(&content)
+            {
+                return prefix;
+            }
+        }
+        if bin_dir.join("msys-2.0.dll").is_file() {
+            return String::new();
+        }
+        if bin_dir.join("cygwin1.dll").is_file() {
+            return "/cygdrive".to_owned();
+        }
+    }
+    "/cygdrive".to_owned()
+}
+
 /// Resolve the effective log file path for a sync run.
 ///
 /// A pre-exec hook (e.g. loglimit) may have rotated the log to a
@@ -1096,5 +1182,45 @@ mod tests {
         assert_eq!(calls.last().map(String::as_str), Some("rm"));
         assert!(!calls.iter().any(|c| c == "stop"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cygpath_tests {
+    use super::{cygpath_with_prefix, parse_fstab_cygdrive};
+
+    #[test]
+    fn cygpath_rewrites_windows_paths() {
+        for (from, to) in [
+            (r"C:\mirrors\debian", "/c/mirrors/debian"),
+            ("e:/srv/", "/e/srv/"),
+            ("D:", "/d"),
+            (r"\\nas\pub\x", "//nas/pub/x"),
+            ("rsync://host/m/", "rsync://host/m/"),
+            ("a::m/", "a::m/"),
+            ("/srv/x", "/srv/x"),
+        ] {
+            assert_eq!(cygpath_with_prefix("", from), to, "{from}");
+        }
+        assert_eq!(
+            cygpath_with_prefix("/cygdrive", r"C:\mirrors\debian"),
+            "/cygdrive/c/mirrors/debian"
+        );
+    }
+
+    #[test]
+    fn parse_fstab_cygdrive_extracts_mount_prefix() {
+        assert_eq!(
+            parse_fstab_cygdrive("# comment\nnone / cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("none /cygdrive cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some("/cygdrive".to_owned())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("# only comments\n\nC:/ /mnt ntfs binary 0 0\n"),
+            None
+        );
     }
 }
