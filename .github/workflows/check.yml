@@ -59,12 +59,13 @@ jobs:
       - run: cargo test --locked -p hustsync-worker --lib
 
   changes:
-    # Not required for the merge queue; gates the compose smoke job so it only
-    # runs when the deploy stack may have changed.
+    # Not required for the merge queue; gates optional jobs so they only
+    # run when relevant files may have changed.
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-26.04
     outputs:
       deploy: ${{ steps.filter.outputs.deploy }}
+      cgroup: ${{ steps.filter.outputs.cgroup }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v3
@@ -73,6 +74,11 @@ jobs:
           filters: |
             deploy:
               - 'deploy/**'
+              - '.github/workflows/check.yml'
+            cgroup:
+              - 'crates/hustsync-worker/src/cgroup*'
+              - 'crates/hustsync-worker/tests/cgroup_root.rs'
+              - 'scripts/cgroup-v1-qemu.sh'
               - '.github/workflows/check.yml'
 
   # Informational smoke test of the compose stack; runs only when deploy files
@@ -95,3 +101,29 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f deploy/compose/compose.yaml -p ci-smoke down -v
+
+  cgroup:
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.cgroup == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: cgroup v2, as root
+        run: |
+          bin=$(cargo test --locked -p hustsync-worker --test cgroup_root --no-run --message-format=json |
+            jq -r 'select(.executable != null and (.target.name == "cgroup_root")) | .executable')
+          sudo "$bin" --ignored --test-threads=1
+      - name: KVM for the v1 guest
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: cgroup v1, in a qemu guest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 busybox-static cpio musl-tools
+          scripts/cgroup-v1-qemu.sh
