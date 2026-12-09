@@ -1,6 +1,6 @@
 //! `exec_on_success` / `exec_on_failure` hook.
 //!
-//! Runs each configured shell command via `sh -c` with a standardised
+//! Runs each configured command through the platform shell (`sh -c`, or `cmd /C` on Windows) with a standardised
 //! env block using canonical `HUSTSYNC_*` variables plus legacy
 //! `TUNASYNC_*` aliases with the same values. Non-zero exit from one
 //! command is logged but does not abort the list; the next command still runs.
@@ -21,6 +21,9 @@ use super::{HookCtx, HookError, JobHook};
 /// Hard-coded 30s per-command budget. Operator-tunable timeouts and
 /// per-status overrides are future extensions.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 const HOOK_ENV_SUFFIXES: &[&str] = &[
     "MIRROR_NAME",
@@ -46,13 +49,36 @@ impl ExecPostHook {
 
     #[allow(clippy::cognitive_complexity)]
     async fn run_commands(&self, phase: &str, cmds: &[String], ctx: &HookCtx) {
+        self.run_commands_with_timeout(phase, cmds, ctx, EXEC_TIMEOUT)
+            .await;
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    async fn run_commands_with_timeout(
+        &self,
+        phase: &str,
+        cmds: &[String],
+        ctx: &HookCtx,
+        budget: Duration,
+    ) {
         if cmds.is_empty() {
             return;
         }
         let env = build_env(ctx, phase);
         for cmd in cmds {
-            let res = timeout(EXEC_TIMEOUT, spawn_shell(cmd, &env)).await;
-            match res {
+            let mut child = match spawn_shell(cmd, &env) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        "{} hook command `{}` failed to spawn: {} — continuing",
+                        self.name(),
+                        cmd,
+                        e
+                    );
+                    continue;
+                }
+            };
+            match timeout(budget, child.wait()).await {
                 Ok(Ok(status)) if status.success() => {}
                 Ok(Ok(status)) => {
                     tracing::warn!(
@@ -64,7 +90,7 @@ impl ExecPostHook {
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
-                        "{} hook command `{}` failed to spawn: {} — continuing",
+                        "{} hook command `{}` wait failed: {} — continuing",
                         self.name(),
                         cmd,
                         e
@@ -72,27 +98,57 @@ impl ExecPostHook {
                 }
                 Err(_) => {
                     tracing::warn!(
-                        "{} hook command `{}` exceeded {:?} — continuing",
+                        "{} hook command `{}` exceeded {:?} — killing",
                         self.name(),
                         cmd,
-                        EXEC_TIMEOUT
+                        budget
                     );
+                    kill_hook_child(&mut child).await;
                 }
             }
         }
     }
 }
 
-async fn spawn_shell(
-    cmd: &str,
-    env: &[(String, String)],
-) -> std::io::Result<std::process::ExitStatus> {
-    let mut child = Command::new("sh");
-    child.arg("-c").arg(cmd);
+fn spawn_shell(cmd: &str, env: &[(String, String)]) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    let mut child = {
+        let mut c = Command::new("cmd");
+        // cmd.exe has its own quoting, so the command line goes through untouched.
+        c.arg("/C").raw_arg(cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        #[cfg(unix)]
+        c.process_group(0);
+        c
+    };
+    child.kill_on_drop(true);
     for (k, v) in env {
         child.env(k, v);
     }
-    child.spawn()?.wait().await
+    child.spawn()
+}
+
+async fn kill_hook_child(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::provider::runner::kill_process_tree(pid, TASKKILL_TIMEOUT).await;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = i32::try_from(pid)
+    {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 fn build_env(ctx: &HookCtx, phase: &str) -> Vec<(String, String)> {
@@ -183,6 +239,103 @@ impl JobHook for ExecPostHook {
 
     async fn post_fail(&self, ctx: &mut HookCtx) -> Result<(), HookError> {
         self.run_commands("post_fail", &self.on_failure, ctx).await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn test_ctx(dir: &TempDir) -> HookCtx {
+        HookCtx {
+            mirror_name: "m".into(),
+            working_dir: dir.path().to_path_buf(),
+            upstream_url: String::new(),
+            log_dir: dir.path().to_path_buf(),
+            log_file: dir.path().join("latest.log"),
+            attempt: 1,
+            env: HashMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_shell_group_and_continues() -> Result<(), Box<dyn std::error::Error>> {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+
+        let dir = TempDir::new()?;
+        let sh_pid = dir.path().join("sh.pid");
+        let child_pid = dir.path().join("child.pid");
+        let marker = dir.path().join("next.txt");
+        let cmds = vec![
+            format!(
+                "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+                sh_pid.display(),
+                child_pid.display()
+            ),
+            format!("echo next > '{}'", marker.display()),
+        ];
+        let hook = ExecPostHook::new(cmds.clone(), vec![]);
+        let ctx = test_ctx(&dir);
+
+        let start = Instant::now();
+        hook.run_commands_with_timeout("post_success", &cmds, &ctx, Duration::from_millis(800))
+            .await;
+
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(std::fs::read_to_string(&marker)?.trim(), "next");
+
+        for pid_file in [&sh_pid, &child_pid] {
+            let pid: i32 = std::fs::read_to_string(pid_file)?.trim().parse()?;
+            let mut dead = false;
+            for _ in 0..50 {
+                if matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH)) {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                dead,
+                "process {pid} from {} survived timeout",
+                pid_file.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timeout_kills_process_tree_and_continues() -> Result<(), Box<dyn std::error::Error>> {
+        const MARK: &str = "127.0.0.78";
+        let dir = TempDir::new()?;
+        let marker = dir.path().join("next.txt");
+        let cmds = vec![
+            format!("ping -n 60 {MARK}"),
+            format!("echo next> \"{}\"", marker.display()),
+        ];
+        let hook = ExecPostHook::new(cmds.clone(), vec![]);
+        let ctx = test_ctx(&dir);
+
+        let start = Instant::now();
+        hook.run_commands_with_timeout("post_success", &cmds, &ctx, Duration::from_millis(1200))
+            .await;
+
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&marker)?.trim(), "next");
+
+        let query = format!(
+            "@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -match '{MARK}').Count"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &query])
+            .output()?;
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
         Ok(())
     }
 }
