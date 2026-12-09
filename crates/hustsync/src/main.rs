@@ -261,7 +261,7 @@ async fn start_worker(
         }
     };
     hustsync_internal::logger::extend(config.log.as_ref()).context("set up [log]")?;
-    hustsync_worker::metrics::Metrics::new(config.metrics.as_ref())
+    hustsync_worker::metrics::Metrics::new(config.metrics.as_ref(), Arc::default())
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("set up [metrics]")?;
 

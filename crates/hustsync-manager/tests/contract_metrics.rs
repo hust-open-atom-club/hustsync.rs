@@ -110,6 +110,8 @@ async fn metrics_cover_syncs_mirrors_and_workers() -> Res {
         r#"hustsync_mirror_status{mirror="m2",status="failed",worker="w1"} 1"#,
         r#"hustsync_mirror_state{mirror="m1",worker="w1"} 2"#,
         r#"hustsync_mirror_state{mirror="m2",worker="w1"} 1"#,
+        r#"hustsync_mirror_failures{mirror="m1",worker="w1"} 0"#,
+        r#"hustsync_mirror_failures{mirror="m2",worker="w1"} 1"#,
         r#"hustsync_mirror_info{mirror="m1",role="master",upstream="rsync://up/m/",worker="w1"} 1"#,
         r#"hustsync_mirror_size_bytes{mirror="m1",worker="w1"} 1500000000"#,
         r#"hustsync_mirror_next_sync_timestamp_seconds{mirror="m1",worker="w1"} 1893456000"#,
@@ -291,6 +293,62 @@ fn unknown_cache_groups_stop_the_manager() -> Res {
     assert!(
         err.to_string().contains("unknown metric group `mirror`"),
         "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_mirrors_export_zero_failure_streaks_before_live_events() -> Res {
+    let (mgr, _dir) = contract::manager_with(None);
+    let adapter = mgr.adapter.as_ref().ok_or("missing adapter")?;
+    let persisted = hustsync_internal::msg::MirrorStatus {
+        name: "persisted".into(),
+        worker: "w1".into(),
+        upstream: "rsync://up/persisted/".into(),
+        size: String::new(),
+        error_msg: String::new(),
+        last_update: hustsync_internal::msg::ZERO_TIME,
+        last_started: hustsync_internal::msg::ZERO_TIME,
+        last_ended: hustsync_internal::msg::ZERO_TIME,
+        next_scheduled: hustsync_internal::msg::ZERO_TIME,
+        status: hustsync_internal::status::SyncStatus::Paused,
+        is_master: true,
+    };
+    adapter.update_mirror_status("w1", "persisted", persisted)?;
+
+    let app = Arc::clone(&mgr).make_router();
+    let text = scrape(&app, "/metrics/mirrors").await?;
+    assert!(
+        text.lines()
+            .any(|l| l == r#"hustsync_mirror_failures{mirror="persisted",worker="w1"} 0"#),
+        "persisted mirror missing zero failure streak:\n{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_disabled_jobs_drops_flushed_mirror_failure_streaks() -> Res {
+    let (mgr, _dir) = contract::manager_with(None);
+    let app = Arc::clone(&mgr).make_router();
+    report(&app, "w1", "m-dead", "failed").await?;
+    report(&app, "w1", "m-dead", "disabled").await?;
+    assert!(
+        scrape(&app, "/metrics/mirrors")
+            .await?
+            .contains(r#"hustsync_mirror_failures{mirror="m-dead",worker="w1"} 1"#)
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(Request::delete("/jobs/disabled").body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(mgr.streaks.all().is_empty());
+
+    let after = scrape(&app, "/metrics/mirrors").await?;
+    assert!(
+        !after.contains(r#"hustsync_mirror_failures{mirror="m-dead""#),
+        "flushed mirror retained failure streak:\n{after}"
     );
     Ok(())
 }

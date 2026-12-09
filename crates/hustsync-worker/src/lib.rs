@@ -244,10 +244,11 @@ impl Worker {
 
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
         let reach = Arc::new(reach::Reach::default());
-        let metrics = metrics::Metrics::new(cfg.metrics.as_ref()).unwrap_or_else(|e| {
-            tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
-            metrics::Metrics::default()
-        });
+        let metrics = metrics::Metrics::new(cfg.metrics.as_ref(), Arc::clone(&reach))
+            .unwrap_or_else(|e| {
+                tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
+                metrics::Metrics::default()
+            });
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
 
@@ -534,8 +535,19 @@ impl Worker {
                 tokio::spawn({
                     let client = client.clone();
                     let msg = sched_msg.clone();
+                    let reach = Arc::clone(&self.reach);
                     async move {
-                        let _ = client.post(&url).json(&msg).send().await;
+                        match client.post(&url).json(&msg).send().await {
+                            Ok(resp) if resp.status().is_success() => {
+                                reach.ok(&root);
+                            }
+                            Ok(resp) => {
+                                reach.fail(&root, &format!("HTTP {}", resp.status()));
+                            }
+                            Err(e) => {
+                                reach.fail(&root, &e.to_string());
+                            }
+                        }
                     }
                 });
             }
