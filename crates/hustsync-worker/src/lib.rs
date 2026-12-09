@@ -315,10 +315,11 @@ impl Worker {
 
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
         let reach = Arc::new(reach::Reach::default());
-        let metrics = metrics::Metrics::new(cfg.metrics.as_ref()).unwrap_or_else(|e| {
-            tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
-            metrics::Metrics::default()
-        });
+        let metrics = metrics::Metrics::new(cfg.metrics.as_ref(), Arc::clone(&reach))
+            .unwrap_or_else(|e| {
+                tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
+                metrics::Metrics::default()
+            });
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
 
