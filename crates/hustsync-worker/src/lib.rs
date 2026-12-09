@@ -205,6 +205,7 @@ pub struct Worker {
     pub semaphore: Arc<Semaphore>,
     pub running: Arc<std::sync::atomic::AtomicUsize>,
     concurrent: usize,
+    metrics: Arc<metrics::Metrics>,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
     /// Tells the status relay to send what is queued and stop.
@@ -238,6 +239,10 @@ impl Worker {
         let cfg = Arc::new(cfg);
 
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
+        let metrics = metrics::Metrics::new(cfg.metrics.as_ref()).unwrap_or_else(|e| {
+            tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
+            metrics::Metrics::default()
+        });
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
 
@@ -287,6 +292,7 @@ impl Worker {
             semaphore,
             running,
             concurrent,
+            metrics: Arc::new(metrics),
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
             drain: CancellationToken::new(),
@@ -580,16 +586,20 @@ impl Worker {
 
     /// Bind and spawn the HTTP (or HTTPS) control server, hooked to the exit token.
     /// Returns `false` if the server could not be started (address parse or TLS error).
-    async fn start_http_server(&self, reload_tx: Option<mpsc::Sender<()>>) -> bool {
-        let app_state = Arc::new(server::AppState {
+    fn app_state(&self, reload_tx: Option<mpsc::Sender<()>>) -> Arc<server::AppState> {
+        Arc::new(server::AppState {
             jobs: Arc::clone(&self.jobs),
             schedule_queue: Arc::clone(&self.schedule_queue),
             semaphore: Arc::clone(&self.semaphore),
             running: Arc::clone(&self.running),
             concurrent: self.concurrent,
             reload_tx,
-        });
-        let app = server::make_http_server(app_state);
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+
+    async fn start_http_server(&self, state: Arc<server::AppState>) -> bool {
+        let app = server::make_http_server(state);
         let listen_addr = self
             .cfg
             .server
@@ -981,7 +991,8 @@ impl Worker {
         };
         self.bootstrap_queue(initial_statuses).await;
 
-        if !self.start_http_server(reload_tx).await {
+        let state = self.app_state(reload_tx);
+        if !self.start_http_server(Arc::clone(&state)).await {
             return;
         }
 
