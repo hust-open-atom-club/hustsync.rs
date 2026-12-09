@@ -4,7 +4,7 @@
 
 mod contract;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     Router,
@@ -180,6 +180,60 @@ async fn next_sync_metric_omits_unscheduled_mirror_states() -> Res {
             "unscheduled mirror `{mirror}` exported stale next_sync:\n{text}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retrying_failed_attempt_counts_in_metrics_without_advancing_streak() -> Res {
+    let (mgr, _dir) = contract::manager_with(None);
+    let app = Arc::clone(&mgr).make_router();
+
+    let status_payload = |status: &str| {
+        json!({
+            "name": "m1", "worker": "w1", "upstream": "rsync://up/m/", "size": "", "error_msg": "retry",
+            "last_update": "1970-01-01T00:00:00Z", "last_started": "1970-01-01T00:00:00Z",
+            "last_ended": "1970-01-01T00:00:00Z", "next_schedule": "1970-01-01T00:00:00Z",
+            "status": status, "is_master": true
+        })
+    };
+
+    for (status, retrying) in [("pre-syncing", false), ("syncing", false), ("failed", true)] {
+        let mut req =
+            Request::post("/workers/w1/jobs/m1").header(header::CONTENT_TYPE, "application/json");
+        if retrying {
+            req = req.header("x-hustsync-retrying", "1");
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(status_payload(status).to_string()))?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert!(
+        mgr.streaks.all().iter().all(|(_, n)| *n == 0),
+        "retrying failure advanced streak: {:?}",
+        mgr.streaks.all()
+    );
+
+    let final_req = Request::post("/workers/w1/jobs/m1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(status_payload("failed").to_string()))?;
+    assert_eq!(
+        app.clone().oneshot(final_req).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        mgr.streaks.all(),
+        vec![(("m1".to_string(), "w1".to_string()), 1)]
+    );
+
+    let syncs = scrape(&app, "/metrics/syncs").await?;
+    assert!(
+        syncs
+            .lines()
+            .any(|l| l == r#"hustsync_syncs_total{mirror="m1",result="failed",worker="w1"} 2"#),
+        "retrying failed attempt dropped from counter:\n{syncs}"
+    );
     Ok(())
 }
 
