@@ -31,11 +31,13 @@ impl metrics::Group for Group {
     }
 }
 
-/// Group caches; empty when the worker is built without metrics.
+/// Group caches and push targets; empty when the worker is built without metrics.
 #[derive(Default)]
 pub struct Metrics {
     #[cfg(feature = "metrics")]
     board: Board<Group>,
+    #[cfg(feature = "push")]
+    push: Vec<metrics::push::Target<Group>>,
     #[cfg(feature = "metrics")]
     reach: Arc<crate::reach::Reach>,
 }
@@ -55,9 +57,15 @@ impl Metrics {
         let cfg = table.map(metrics::MetricsConfig::parse).transpose()?;
         #[cfg(feature = "metrics")]
         let cfg = cfg.as_ref();
+        #[cfg(all(feature = "metrics", not(feature = "push")))]
+        if cfg.is_some_and(|c| !c.push.is_empty()) {
+            return Err("[[metrics.push]]: built without a push feature".into());
+        }
         Ok(Self {
             #[cfg(feature = "metrics")]
             board: Board::new(cfg)?,
+            #[cfg(feature = "push")]
+            push: metrics::push::Target::all(cfg.map_or(&[][..], |c| &c.push))?,
             #[cfg(feature = "metrics")]
             reach,
         })
@@ -149,6 +157,27 @@ fn links(reach: &crate::reach::Reach) -> Res<Vec<MetricFamily>> {
         }
     }
     Ok([up.collect(), failures.collect(), last.collect()].concat())
+}
+
+/// Pushes to each `[[metrics.push]]` target until the handles are aborted.
+#[cfg(feature = "push")]
+pub fn push(
+    s: &std::sync::Arc<AppState>,
+    client: &reqwest::Client,
+    worker_name: &str,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let weak = std::sync::Arc::downgrade(s);
+    let origin = metrics::push::Origin {
+        service: "hustsync-worker",
+        instance: worker_name.to_owned(),
+    };
+    metrics::push::spawn(s.metrics.push.clone(), client, origin, move |g| {
+        let weak = std::sync::Weak::clone(&weak);
+        async move {
+            let s = weak.upgrade().ok_or("worker stopped")?;
+            gather(&s, g).await
+        }
+    })
 }
 
 #[cfg(feature = "p8s")]
