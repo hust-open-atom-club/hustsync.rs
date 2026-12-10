@@ -149,3 +149,38 @@ async fn stop_during_sync_reports_nothing() -> Res {
     assert_eq!(job.state(), STATE_PAUSED);
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_attempt_before_retry_success_keeps_retrying_flag() -> Res {
+    let dir = TempDir::new()?;
+    let script = dir.path().join("flaky.sh");
+    let flag = dir.path().join("ran");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 0; else touch '{}'; exit 1; fi\n",
+            flag.display(),
+            flag.display()
+        ),
+    )?;
+    let cmd = format!("sh {}", script.display());
+    let (job, mut rx, _sem) = spawn(&dir, &cmd, 2, vec![], 1)?;
+    job.send_ctrl(CtrlAction::Start).await?;
+
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let msg = next(&mut rx, 10).await.ok_or("missing status message")?;
+        seen.push((msg.status, msg.retrying, msg.schedule));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (SyncStatus::PreSyncing, false, false),
+            (SyncStatus::Syncing, false, false),
+            (SyncStatus::Failed, true, false),
+            (SyncStatus::Syncing, false, false),
+            (SyncStatus::Success, false, true),
+        ]
+    );
+    Ok(())
+}

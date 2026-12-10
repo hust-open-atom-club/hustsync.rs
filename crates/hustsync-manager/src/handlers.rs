@@ -164,6 +164,13 @@ pub async fn flush_disabled_jobs(
 ) -> Response {
     match adapter.flush_disabled_jobs() {
         Ok(_) => {
+            if let Ok(rows) = adapter.list_all_mirror_status() {
+                let live = rows
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.worker.as_str()))
+                    .collect();
+                manager.streaks.retain_keys(&live);
+            }
             refresh_status_file(&manager, adapter.as_ref());
             ok_message("flushed")
         }
@@ -178,6 +185,7 @@ pub async fn update_job_of_worker(
     State(manager): State<Arc<Manager>>,
     Database(adapter): Database,
     Path((worker_id, mirror_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     Json(mut status): Json<MirrorStatus>,
 ) -> Response {
     if status.name.is_empty() {
@@ -215,8 +223,17 @@ pub async fn update_job_of_worker(
         status.size = cur.size.clone();
     }
 
+    let retrying = headers
+        .get("x-hustsync-retrying")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+
     match adapter.update_mirror_status(&worker_id, &mirror_id, status) {
         Ok(new_status) => {
+            if !retrying {
+                manager.streaks.record(&new_status);
+            }
+            #[cfg(feature = "metrics")]
             manager.metrics.record(&worker_id, &mirror_id, &new_status);
             refresh_status_file(&manager, adapter.as_ref());
             ok_json(new_status)

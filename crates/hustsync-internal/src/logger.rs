@@ -7,13 +7,18 @@ use serlog::{
 };
 use tracing_subscriber::prelude::*;
 
+/// Alert events stay on whatever level the flags or `[log]` pick.
+const ALERT: &str = "hustsync::alert=info";
+
 fn cli_filter(verbose: bool, debug: bool) -> String {
     let level = match (debug, verbose) {
         (true, _) => "debug",
         (_, true) => "info",
         _ => "warn",
     };
-    format!("hustsync={level},hustsynctl={level},tracing_subscriber={level},rustls={level},{level}")
+    format!(
+        "hustsync={level},hustsynctl={level},tracing_subscriber={level},rustls={level},{level},{ALERT}"
+    )
 }
 
 fn resolve_filter(
@@ -82,7 +87,8 @@ pub fn init_logger(
     Ok(guard)
 }
 
-/// Adds the sinks of a config's `[log]` table, such as Loki or mail, and applies its `filter` unless a valid `RUST_LOG` is set.
+/// Adds the sinks of a config's `[log]` table, such as Loki or mail, and applies its `filter` unless a valid `RUST_LOG` is set;
+/// `hustsync::alert` stays at `info` unless the filter names it.
 pub fn extend(log: Option<&toml::Table>) -> serlog::Result<()> {
     let rust_log = std::env::var("RUST_LOG").ok();
     extend_with_rust_log(log, rust_log.as_deref())
@@ -103,7 +109,12 @@ fn extend_with_rust_log(log: Option<&toml::Table>, rust_log: Option<&str>) -> se
         let spec = spec
             .as_str()
             .ok_or_else(|| bad("[log]: `filter` takes a string".into()))?;
-        let parsed: serlog::Filter = spec
+        let full = if spec.contains("hustsync::alert") {
+            spec.to_owned()
+        } else {
+            format!("{spec},{ALERT}")
+        };
+        let parsed: serlog::Filter = full
             .parse()
             .map_err(|e| bad(format!("[log]: filter `{spec}`: {e}")))?;
         if valid_rust_log(rust_log).is_none() {
