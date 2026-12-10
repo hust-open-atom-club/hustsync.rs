@@ -6,7 +6,7 @@ use std::{
     io::Write as _,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::atomic::AtomicU32,
+    sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
 
@@ -15,6 +15,7 @@ use hustsync_internal::util::expand_tilde;
 use tokio::process::Command;
 
 use super::ProviderError;
+use crate::cgroup::{self, Cgroups};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DockerTimeouts {
@@ -62,6 +63,7 @@ pub enum Runner {
     #[default]
     Direct,
     Docker(Docker),
+    Cgroup(Arc<Cgroups>, Option<MemBytes>),
 }
 
 /// Container settings merged from `[docker]` and the mirror's `docker_*` fields.
@@ -85,17 +87,23 @@ pub struct Job<'a> {
 }
 
 impl Runner {
-    /// Docker when `[docker]` is enabled and the mirror sets `docker_image`, else direct.
+    /// Docker when enabled and the mirror sets `docker_image`, else a cgroup when enabled, else direct.
     pub fn new(
         docker: Option<&WorkerDockerConfig>,
+        cg: Option<&Arc<Cgroups>>,
         m: &MirrorConfig,
         worker_name: Option<&str>,
     ) -> Self {
+        let fallback = || {
+            cg.map_or(Self::Direct, |cg| {
+                Self::Cgroup(Arc::clone(cg), m.memory_limit)
+            })
+        };
         let (Some(d), Some(image)) = (docker, m.docker_image.as_deref()) else {
-            return Self::Direct;
+            return fallback();
         };
         if d.enable != Some(true) || image.trim().is_empty() {
-            return Self::Direct;
+            return fallback();
         }
         let ro = m
             .exclude_file
@@ -156,7 +164,7 @@ impl Runner {
     }
 
     /// Builds the command running `prog args` for `job`.
-    pub fn command(
+    pub async fn command(
         &self,
         prog: &str,
         args: &[String],
@@ -174,10 +182,26 @@ impl Runner {
                 cmd.args(d.args(job, env_file.as_deref())).arg(prog);
                 (cmd, env_file)
             }
+            Self::Cgroup(cg, mem) => {
+                let dir = cg.create(job.name, *mem).await?;
+                let mut cmd = Command::new(prog);
+                cmd.envs(job.env);
+                if let Err(err) = cgroup::attach(&mut cmd, &dir) {
+                    let _ = cg.finish(job.name).await;
+                    return Err(ProviderError::Io(err));
+                }
+                (cmd, None)
+            }
         };
-        cmd.args(args).current_dir(job.dir);
+        cmd.args(args)
+            .current_dir(job.dir)
+            .stdin(std::process::Stdio::null());
+        // A session of its own keeps the job off the worker's terminal, so shells like fpsync never stop on SIGTTOU.
         #[cfg(unix)]
-        cmd.process_group(0);
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into));
+        }
         Ok(PreparedCommand {
             cmd,
             _env_file: env_file,
@@ -215,14 +239,14 @@ impl Runner {
         super::terminate_pgid(pgid, name).await;
     }
 
-    /// Waits for `--rm` to remove the container, falling back to `docker rm -f` on timeout.
-    pub async fn finish(&self, name: &str) -> Result<(), ProviderError> {
+    /// Cleans up after the child exits: waits for `--rm` on Docker, or kills leftovers and checks OOM on cgroup.
+    pub async fn finish(&self, name: &str) -> Result<bool, ProviderError> {
         self.finish_with(name, &resolve_docker_bin(), DEFAULT_DOCKER_TIMEOUTS, false)
             .await
     }
 
-    /// Waits for `--rm` after cancellation or timeout, forcing removal if the container is still active.
-    pub async fn finish_after_cancel(&self, name: &str) -> Result<(), ProviderError> {
+    /// Cleans up after cancellation or timeout, forcing container removal if the container is still active.
+    pub async fn finish_after_cancel(&self, name: &str) -> Result<bool, ProviderError> {
         self.finish_with(name, &resolve_docker_bin(), DEFAULT_DOCKER_TIMEOUTS, true)
             .await
     }
@@ -233,14 +257,16 @@ impl Runner {
         docker_bin: &Path,
         timeouts: DockerTimeouts,
         force_active: bool,
-    ) -> Result<(), ProviderError> {
-        let Self::Docker(d) = self else {
-            return Ok(());
+    ) -> Result<bool, ProviderError> {
+        let d = match self {
+            Self::Direct => return Ok(false),
+            Self::Cgroup(cg, _) => return cg.finish(name).await.map_err(ProviderError::Io),
+            Self::Docker(d) => d,
         };
         let cname = d.container_name(name);
         let filter = exact_name_filter(&cname);
         if poll_container_exit(&cname, &filter, docker_bin, timeouts, force_active).await {
-            return Ok(());
+            return Ok(false);
         }
         tracing::warn!("container {cname} still present; forcing docker rm -f");
         if let Err(rm_err) =
@@ -254,11 +280,11 @@ impl Runner {
             .await
                 && out.stdout.trim_ascii().is_empty()
             {
-                return Ok(());
+                return Ok(false);
             }
             return Err(rm_err);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -619,7 +645,7 @@ pub(crate) mod tests {
             (Some(&on), Some("")),
         ] {
             assert!(matches!(
-                Runner::new(docker, &mirror(image), None),
+                Runner::new(docker, None, &mirror(image), None),
                 Runner::Direct
             ));
         }
@@ -631,8 +657,22 @@ pub(crate) mod tests {
             memory: Some(MemBytes(1 << 30)),
         };
         assert!(matches!(
-            Runner::new(Some(&on), &mirror(Some("img")), Some("w1")),
+            Runner::new(Some(&on), None, &mirror(Some("img")), Some("w1")),
             Runner::Docker(d) if d == want
+        ));
+
+        let cg = Arc::new(Cgroups::stub(PathBuf::from("/sys/fs/cgroup")));
+        assert!(matches!(
+            Runner::new(Some(&on), Some(&cg), &mirror(Some("img")), Some("w1")),
+            Runner::Docker(_)
+        ));
+        assert!(matches!(
+            Runner::new(Some(&on), Some(&cg), &mirror(None), Some("w1")),
+            Runner::Cgroup(_, Some(MemBytes(m))) if m == (1 << 30)
+        ));
+        assert!(matches!(
+            Runner::new(None, None, &mirror(None), Some("w1")),
+            Runner::Direct
         ));
     }
 
@@ -704,8 +744,9 @@ pub(crate) mod tests {
         assert!(plain.contains(&"B=2".to_owned()));
     }
 
-    #[test]
-    fn docker_command_isolates_mirror_env_from_client() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn docker_command_isolates_mirror_env_from_client()
+    -> Result<(), Box<dyn std::error::Error>> {
         let env = BTreeMap::from([
             ("DOCKER_HOST".into(), "tcp://127.0.0.1:2375".into()),
             ("DOCKER_CONTEXT".into(), "other".into()),
@@ -728,7 +769,7 @@ pub(crate) mod tests {
             options: vec![],
             memory: None,
         };
-        let docker_cmd = Runner::Docker(d).command("sh", &[], job)?;
+        let docker_cmd = Runner::Docker(d).command("sh", &[], job).await?;
         let args: Vec<String> = docker_cmd
             .as_std()
             .get_args()
@@ -794,7 +835,7 @@ pub(crate) mod tests {
             log_file: &dir,
             env: &env,
         };
-        let direct_cmd = Runner::Direct.command("sh", &[], direct_job)?;
+        let direct_cmd = Runner::Direct.command("sh", &[], direct_job).await?;
         let direct_envs: Vec<String> = direct_cmd
             .as_std()
             .get_envs()
@@ -842,10 +883,10 @@ pub(crate) mod tests {
             options: None,
         };
         let m = mirror(Some("alpine:3.23"));
-        let Runner::Docker(d1) = Runner::new(Some(&on), &m, Some("w/1")) else {
+        let Runner::Docker(d1) = Runner::new(Some(&on), None, &m, Some("w/1")) else {
             return Err("expected Docker runner for d1");
         };
-        let Runner::Docker(d2) = Runner::new(Some(&on), &m, Some("w_2f1")) else {
+        let Runner::Docker(d2) = Runner::new(Some(&on), None, &m, Some("w_2f1")) else {
             return Err("expected Docker runner for d2");
         };
         assert_ne!(d1.container_name("m"), d2.container_name("m"));
@@ -896,7 +937,7 @@ pub(crate) mod tests {
         let mut m = mirror(Some("alpine:3.23"));
         m.exclude_file = Some("".into());
         m.docker_volumes = Some(vec!["../cache:/cache".into()]);
-        let Runner::Docker(d) = Runner::new(Some(&on), &m, Some("w1")) else {
+        let Runner::Docker(d) = Runner::new(Some(&on), None, &m, Some("w1")) else {
             return Err("expected Docker runner");
         };
         assert_eq!(d.volumes[1], "myvol:/data");
@@ -916,7 +957,7 @@ pub(crate) mod tests {
 
         let mut m2 = mirror(Some("alpine:3.23"));
         m2.exclude_file = Some("./ex.txt".into());
-        let Runner::Docker(d2) = Runner::new(Some(&on), &m2, Some("w1")) else {
+        let Runner::Docker(d2) = Runner::new(Some(&on), None, &m2, Some("w1")) else {
             return Err("expected Docker runner");
         };
         let ex_vol = d2.volumes.last().map(String::as_str).unwrap_or("");
@@ -1113,8 +1154,8 @@ exit 0
         })
     }
 
-    #[test]
-    fn env_file_eligibility_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn env_file_eligibility_boundaries() -> Result<(), Box<dyn std::error::Error>> {
         for (k, v) in [
             ("TOKEN", "s3cret"),
             ("EMPTY_VAL", ""),
@@ -1155,7 +1196,7 @@ exit 0
         let Runner::Docker(d) = docker_runner() else {
             return Err("expected docker runner".into());
         };
-        let cmd = Runner::Docker(d).command("sh", &[], job)?;
+        let cmd = Runner::Docker(d).command("sh", &[], job).await?;
         assert!(cmd.env_file_path().is_none());
         let args: Vec<String> = cmd
             .as_std()

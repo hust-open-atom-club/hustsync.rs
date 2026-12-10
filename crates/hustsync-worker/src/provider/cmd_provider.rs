@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext, arm_cancel,
-    fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable, provider_env,
-    resolve_log_file, run_child_with_cancellation,
+    command_cancellable, fire_cancel, impl_provider_getters, log_provider_failure,
+    prepare_cancellable, provider_env, resolve_log_file, run_child_with_cancellation,
 };
 
 pub struct CmdProviderConfig {
@@ -27,6 +27,7 @@ pub struct CmdProvider {
     fail_on_match: Option<Regex>,
     size_pattern: Option<Regex>,
     data_size: Mutex<Option<String>>,
+    kind: ProviderType,
     // We store the running process PGID here so terminate() can kill it
     // without needing to acquire a Mutex that run() might be holding.
     running_pgid: AtomicU32,
@@ -34,13 +35,21 @@ pub struct CmdProvider {
 }
 
 impl CmdProvider {
-    pub fn new(mut config: CmdProviderConfig) -> Result<Self, ProviderError> {
+    pub fn new(config: CmdProviderConfig) -> Result<Self, ProviderError> {
+        let cmd_args = shlex::split(&config.command)
+            .ok_or_else(|| ProviderError::Config("Failed to parse command with shlex".into()))?;
+        Self::with_argv(config, ProviderType::Command, cmd_args)
+    }
+
+    /// Runs a ready-made argument list, reported as `kind`.
+    pub fn with_argv(
+        mut config: CmdProviderConfig,
+        kind: ProviderType,
+        cmd_args: Vec<String>,
+    ) -> Result<Self, ProviderError> {
         if config.common.retry == 0 {
             config.common.retry = 2;
         }
-
-        let cmd_args = shlex::split(&config.command)
-            .ok_or_else(|| ProviderError::Config("Failed to parse command with shlex".into()))?;
 
         if cmd_args.is_empty() {
             return Err(ProviderError::Config("Command is empty".into()));
@@ -62,6 +71,7 @@ impl CmdProvider {
             fail_on_match,
             size_pattern,
             data_size: Mutex::new(None),
+            kind,
             running_pgid: AtomicU32::new(0),
             active_cancel: std::sync::Mutex::new(None),
         })
@@ -70,7 +80,11 @@ impl CmdProvider {
 
 #[async_trait]
 impl MirrorProvider for CmdProvider {
-    impl_provider_getters!(CmdProvider, ProviderType::Command);
+    impl_provider_getters!(CmdProvider, field kind);
+
+    fn daemon(&self) -> bool {
+        self.kind == ProviderType::Lsyncd
+    }
 
     async fn run(&self, ctx: RunContext) -> Result<(), ProviderError> {
         if ctx.attempt > 1 {
@@ -114,19 +128,20 @@ impl MirrorProvider for CmdProvider {
             .cmd_args
             .split_first()
             .ok_or_else(|| ProviderError::Config("Command is empty".into()))?;
-        let mut cmd = common
-            .runner
-            .command(prog, args, common.job(&effective_log_file, &env))?;
+        let mut cmd = command_cancellable(
+            common,
+            prog,
+            args,
+            common.job(&effective_log_file, &env),
+            &run_cancel,
+        )
+        .await?;
         cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
-        if run_cancel.is_cancelled() {
-            return Err(ProviderError::Terminated);
-        }
-
         tracing::info!("Starting command provider for {}", self.config.common.name);
 
-        let mut spawned_child = cmd.spawn()?;
+        let mut spawned_child = super::spawn_checked(&mut cmd, &run_cancel, common).await?;
         let _pgid_guard = super::PgidGuard(&self.running_pgid);
 
         // Record the PID so terminate() can kill it without locks

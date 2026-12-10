@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -15,16 +18,21 @@ use nix::unistd::Pid;
 use hustsync_config_parser::{MirrorConfig, WorkerConfig};
 use hustsync_internal::util::{expand_tilde, format_path};
 
+use crate::cgroup::Cgroups;
+
 use self::cmd_provider::{CmdProvider, CmdProviderConfig};
 use self::rsync_provider::{RsyncProvider, RsyncProviderConfig};
 use self::two_stage_rsync_provider::{TwoStageRsyncProvider, TwoStageRsyncProviderConfig};
 
 pub mod cmd_provider;
+pub mod ftpsync;
 pub mod rsync_provider;
 pub mod runner;
+pub mod tool;
 pub mod two_stage_rsync_provider;
 
 pub use runner::{Docker, Job, PreparedCommand, Runner};
+pub use tool::Tool;
 
 /// Base rsync arguments shared by both the standard rsync provider (full
 /// sync) and the two-stage provider's stage-2 pass.
@@ -169,6 +177,30 @@ pub(crate) async fn prepare_cancellable_with(
     }
 }
 
+pub(crate) async fn command_cancellable(
+    common: &CommonProviderConfig,
+    prog: &str,
+    args: &[String],
+    job: runner::Job<'_>,
+    cancel: &CancellationToken,
+) -> Result<PreparedCommand, ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = common.runner.finish_after_cancel(&common.name).await;
+            Err(ProviderError::Terminated)
+        }
+        res = common.runner.command(prog, args, job) => {
+            let cmd = res?;
+            if cancel.is_cancelled() {
+                let _ = common.runner.finish_after_cancel(&common.name).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(cmd)
+        }
+    }
+}
+
 /// Read the last `max_lines` non-empty lines from a log file.
 /// Returns an empty string on any I/O error — callers use this for
 /// best-effort diagnostic context, never for control flow.
@@ -200,12 +232,10 @@ pub(crate) async fn log_provider_failure(kind: &str, name: &str, msg: &str, log_
     }
 }
 
-/// Send SIGTERM then SIGKILL (after 2 s) to the process group identified by
-/// `pgid`.
+/// Sends SIGTERM to the process group `pgid`, and SIGKILL if it is not gone within 2 s.
 ///
 /// Skips the kill entirely when `raw == 0` (not running) or `raw == u32::MAX`
-/// (spawning sentinel). SIGKILL on an already-exited group yields ESRCH,
-/// which is logged at DEBUG and otherwise ignored.
+/// (spawning sentinel). The leader must be reaped meanwhile, or its zombie keeps the group alive.
 #[cfg(unix)]
 pub(crate) async fn terminate_pgid(pgid: &AtomicU32, name: &str) {
     let raw = pgid.load(Ordering::Acquire);
@@ -215,7 +245,13 @@ pub(crate) async fn terminate_pgid(pgid: &AtomicU32, name: &str) {
     let pid = Pid::from_raw(-(i32::try_from(raw).unwrap_or(i32::MAX)));
     let _ = signal::kill(pid, Signal::SIGTERM);
     tracing::debug!("{}: sent SIGTERM to pgid {}", name, raw);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     if let Err(e) = signal::kill(pid, Signal::SIGKILL) {
         tracing::debug!(
             "{}: SIGKILL pgid {}: {} (likely already exited)",
@@ -368,17 +404,13 @@ pub(crate) async fn store_rsync_data_size(data_size: &Mutex<Option<String>>, log
 /// provider can still implement `run()`, `terminate()`, and `data_size()`
 /// manually.
 macro_rules! impl_provider_getters {
-    ($ty:ty, $variant:expr) => {
+    (@common) => {
         fn name(&self) -> &str {
             &self.config.common.name
         }
 
         fn upstream(&self) -> &str {
             &self.config.common.upstream_url
-        }
-
-        fn provider_type(&self) -> $crate::provider::ProviderType {
-            $variant
         }
 
         fn interval(&self) -> ::std::time::Duration {
@@ -409,6 +441,20 @@ macro_rules! impl_provider_getters {
             self.config.common.is_master
         }
     };
+    ($ty:ty, field $f:ident) => {
+        fn provider_type(&self) -> $crate::provider::ProviderType {
+            self.$f
+        }
+
+        $crate::provider::impl_provider_getters!(@common);
+    };
+    ($ty:ty, $variant:expr) => {
+        fn provider_type(&self) -> $crate::provider::ProviderType {
+            $variant
+        }
+
+        $crate::provider::impl_provider_getters!(@common);
+    };
 }
 
 pub(crate) use impl_provider_getters;
@@ -418,6 +464,25 @@ pub(crate) struct PgidGuard<'a>(pub &'a AtomicU32);
 impl Drop for PgidGuard<'_> {
     fn drop(&mut self) {
         self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Checks cancellation before spawning and cleans up runner resources if spawn or cancel fails.
+pub(crate) async fn spawn_checked(
+    cmd: &mut PreparedCommand,
+    cancel: &CancellationToken,
+    common: &CommonProviderConfig,
+) -> Result<tokio::process::Child, ProviderError> {
+    if cancel.is_cancelled() {
+        let _ = common.runner.finish_after_cancel(&common.name).await;
+        return Err(ProviderError::Terminated);
+    }
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(err) => {
+            let _ = common.runner.finish(&common.name).await;
+            Err(ProviderError::Io(err))
+        }
     }
 }
 
@@ -444,12 +509,28 @@ async fn stop_and_reap_child_with(
     timeouts: runner::DockerTimeouts,
 ) -> ProviderError {
     tracing::warn!("{}: {err}", common.name);
-    common
-        .runner
-        .stop_with(&common.name, pgid, docker_bin, timeouts)
-        .await;
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    #[cfg(unix)]
+    {
+        let (_, waited) = tokio::join!(
+            common
+                .runner
+                .stop_with(&common.name, pgid, docker_bin, timeouts),
+            tokio::time::timeout(Duration::from_secs(3), child.wait())
+        );
+        if waited.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        common
+            .runner
+            .stop_with(&common.name, pgid, docker_bin, timeouts)
+            .await;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
     pgid.store(0, Ordering::Release);
     finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
     err
@@ -493,11 +574,14 @@ async fn handle_child_exit_with(
         finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
         return Err(ProviderError::Terminated);
     }
-    common
+    let oom = common
         .runner
         .finish_with(&common.name, docker_bin, timeouts, false)
         .await?;
-    res.map_err(ProviderError::Io)
+    match res {
+        Ok(_) if oom => Err(ProviderError::OutOfMemory),
+        res => res.map_err(ProviderError::Io),
+    }
 }
 
 pub(crate) async fn run_child_with_cancellation_with(
@@ -561,6 +645,8 @@ pub enum ProviderError {
     AlreadyRunning,
     #[error("terminated by operator")]
     Terminated,
+    #[error("killed by the OOM killer, memory_limit exceeded")]
+    OutOfMemory,
     #[error("config: {0}")]
     Config(String),
 }
@@ -570,6 +656,9 @@ pub enum ProviderType {
     Command,
     Rsync,
     TwoStageRsync,
+    Fpsync,
+    Ftpsync,
+    Lsyncd,
 }
 
 #[async_trait]
@@ -612,6 +701,11 @@ pub trait MirrorProvider: Send + Sync {
 
     /// Is this a master mirror node?
     fn is_master(&self) -> bool;
+
+    /// Whether the provider keeps running until stopped, like lsyncd.
+    fn daemon(&self) -> bool {
+        false
+    }
 }
 
 /// Construct a concrete provider from a `MirrorConfig` + the worker's
@@ -629,6 +723,7 @@ pub fn build_provider(
     name: &str,
     m_cfg: &MirrorConfig,
     g_cfg: &WorkerConfig,
+    cg: Option<&Arc<Cgroups>>,
 ) -> Result<Box<dyn MirrorProvider>, ProviderError> {
     let global = g_cfg.global.as_ref();
 
@@ -723,6 +818,7 @@ pub fn build_provider(
 
     let runner = Runner::new(
         g_cfg.docker.as_ref(),
+        cg,
         m_cfg,
         g_cfg.global.as_ref().and_then(|g| g.name.as_deref()),
     );
@@ -813,6 +909,61 @@ pub fn build_provider(
                 common,
             };
             Ok(Box::new(TwoStageRsyncProvider::new(cfg)?))
+        }
+        "fpsync" | "lsyncd" => {
+            let (tool, opts) = match p_type {
+                "fpsync" => (Tool::Fpsync, &m_cfg.fpsync_options),
+                _ => (Tool::Lsyncd, &m_cfg.lsyncd_options),
+            };
+            let bin = m_cfg.command.as_deref().unwrap_or(p_type);
+            let argv = tool.argv(
+                bin,
+                opts.as_deref().unwrap_or_default(),
+                &common.upstream_url,
+                &common.working_dir,
+            );
+            let mut common = common;
+            if tool.daemon() {
+                common.timeout = Duration::ZERO;
+            }
+            let cfg = CmdProviderConfig {
+                command: argv.join(" "),
+                fail_on_match: m_cfg.fail_on_match.clone(),
+                size_pattern: m_cfg.size_pattern.clone(),
+                common,
+            };
+            Ok(Box::new(CmdProvider::with_argv(cfg, tool.into(), argv)?))
+        }
+        "ftpsync" => {
+            let home = Path::new(&common.log_dir).join(".ftpsync");
+            let archive = ftpsync::Archive {
+                name,
+                upstream: &common.upstream_url,
+                to: &common.working_dir,
+                log_dir: &common.log_dir,
+                user: m_cfg.username.as_deref(),
+                extra: m_cfg.ftpsync_conf.as_deref().unwrap_or_default(),
+            };
+            archive.write_config(&home)?;
+            let argv = archive.argv(m_cfg.command.as_deref().unwrap_or("ftpsync"));
+            let mut common = common;
+            common
+                .env
+                .insert("HOME".into(), home.to_string_lossy().into_owned());
+            if let Some(pw) = &m_cfg.password {
+                common.env.insert("RSYNC_PASSWORD".into(), pw.clone());
+            }
+            let cfg = CmdProviderConfig {
+                command: argv.join(" "),
+                fail_on_match: m_cfg.fail_on_match.clone(),
+                size_pattern: m_cfg.size_pattern.clone(),
+                common,
+            };
+            Ok(Box::new(CmdProvider::with_argv(
+                cfg,
+                ProviderType::Ftpsync,
+                argv,
+            )?))
         }
         _ => Err(ProviderError::Config(format!(
             "unknown provider type `{p_type}`"
