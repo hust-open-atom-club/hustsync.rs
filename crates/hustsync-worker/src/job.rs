@@ -216,7 +216,22 @@ impl JobActor {
         count: usize,
         ctx: &mut crate::hooks::HookCtx,
     ) {
+        let _ = Self::run_post_checked(phase, hooks, count, ctx).await;
+    }
+
+    async fn run_post_filtered(
+        phase: PostPhase,
+        hooks: &[Arc<dyn crate::hooks::JobHook>],
+        count: usize,
+        ctx: &mut crate::hooks::HookCtx,
+        fatal_only: Option<bool>,
+    ) -> Result<(), crate::hooks::HookError> {
         for hook in hooks.iter().take(count).rev() {
+            if let Some(want) = fatal_only
+                && hook.fail_on_post_success_error() != want
+            {
+                continue;
+            }
             let res = match phase {
                 PostPhase::PostExec => hook.post_exec(ctx).await,
                 PostPhase::PostSuccess => hook.post_success(ctx).await,
@@ -224,8 +239,30 @@ impl JobActor {
             };
             if let Err(e) = res {
                 tracing::warn!("hook {} failed in {:?}: {}", hook.name(), phase, e);
+                if fatal_only == Some(true) {
+                    return Err(e);
+                }
             }
         }
+        Ok(())
+    }
+
+    async fn run_post_checked(
+        phase: PostPhase,
+        hooks: &[Arc<dyn crate::hooks::JobHook>],
+        count: usize,
+        ctx: &mut crate::hooks::HookCtx,
+    ) -> Result<(), crate::hooks::HookError> {
+        if matches!(phase, PostPhase::PostSuccess) {
+            if let Err(e) = Self::run_post_filtered(phase, hooks, count, ctx, Some(true)).await {
+                let _ =
+                    Self::run_post_filtered(PostPhase::PostFail, hooks, count, ctx, Some(false))
+                        .await;
+                return Err(e);
+            }
+            return Self::run_post_filtered(phase, hooks, count, ctx, Some(false)).await;
+        }
+        Self::run_post_filtered(phase, hooks, count, ctx, None).await
     }
 
     async fn report_status(
@@ -381,7 +418,7 @@ impl JobActor {
             match run_result {
                 Ok(_) => {
                     tracing::info!("Job {} sync succeeded", name);
-                    Self::run_post(
+                    let post_res = Self::run_post_checked(
                         PostPhase::PostSuccess,
                         &hooks,
                         pre_exec_count,
@@ -389,6 +426,13 @@ impl JobActor {
                     )
                     .await;
                     let is_ready = state.load(Ordering::Acquire) == STATE_READY;
+                    if let Err(e) = post_res {
+                        report(SyncStatus::Failed, e.to_string(), is_ready).await;
+                        return Err(ProviderError::Execution {
+                            code: -1,
+                            msg: e.to_string(),
+                        });
+                    }
                     report(SyncStatus::Success, "".into(), is_ready).await;
                     return Ok(());
                 }
@@ -582,5 +626,77 @@ mod tests {
         assert_eq!((local.minute() % 30, local.second()), (0, 0));
         assert_eq!(job(Some("0 0 31 2 *"))?.next_run(now), None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod post_hook_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fatal_post_success_failure_skips_status_success_and_runs_post_fail() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        use async_trait::async_trait;
+
+        use crate::hooks::{HookCtx, HookError, JobHook};
+
+        struct FatalFailHook;
+        #[async_trait]
+        impl JobHook for FatalFailHook {
+            fn name(&self) -> &str {
+                "fatal"
+            }
+            fn fail_on_post_success_error(&self) -> bool {
+                true
+            }
+            async fn post_success(&self, _ctx: &mut HookCtx) -> Result<(), HookError> {
+                Err(HookError::config("fatal", "publish failed"))
+            }
+        }
+
+        struct StatusHook {
+            ok_ran: Arc<AtomicBool>,
+            fail_ran: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl JobHook for StatusHook {
+            fn name(&self) -> &str {
+                "status"
+            }
+            async fn post_success(&self, _ctx: &mut HookCtx) -> Result<(), HookError> {
+                self.ok_ran.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            }
+            async fn post_fail(&self, _ctx: &mut HookCtx) -> Result<(), HookError> {
+                self.fail_ran.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let ok_ran = Arc::new(AtomicBool::new(false));
+        let fail_ran = Arc::new(AtomicBool::new(false));
+        let hooks: Vec<Arc<dyn JobHook>> = vec![
+            Arc::new(FatalFailHook),
+            Arc::new(StatusHook {
+                ok_ran: Arc::clone(&ok_ran),
+                fail_ran: Arc::clone(&fail_ran),
+            }),
+        ];
+        let mut ctx = HookCtx {
+            mirror_name: "m".into(),
+            working_dir: PathBuf::new(),
+            upstream_url: String::new(),
+            log_dir: PathBuf::new(),
+            log_file: PathBuf::new(),
+            attempt: 0,
+            env: HashMap::new(),
+        };
+        let res = JobActor::run_post_checked(PostPhase::PostSuccess, &hooks, 2, &mut ctx).await;
+        assert!(res.is_err());
+        assert!(!ok_ran.load(AtomicOrdering::SeqCst));
+        assert!(fail_ran.load(AtomicOrdering::SeqCst));
     }
 }

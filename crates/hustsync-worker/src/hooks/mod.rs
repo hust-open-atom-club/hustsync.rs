@@ -10,8 +10,11 @@
 //! sync without running the provider; `post_fail` still runs on
 //! already-executed hooks so operators see a complete trail.
 //!
-//! A hook returning `Err(_)` from any `post_*` phase is logged but
-//! does not change the recorded sync outcome.
+//! A hook returning `Err(_)` from any `post_*` phase is logged and
+//! does not change the recorded sync outcome, unless `fail_on_post_success_error()`
+//! returns `true` (e.g. `BtrfsSnapshotHook`), in which case a `post_success`
+//! error aborts remaining `post_success` hooks, runs non-fatal `post_fail` hooks,
+//! and records the job as `Failed`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,12 +23,16 @@ use async_trait::async_trait;
 
 pub use crate::error::{HookError, HookErrorKind};
 
+#[cfg(target_os = "linux")]
+pub mod btrfs;
 pub mod exec;
 pub mod loglimit;
 pub mod working_dir;
 #[cfg(target_os = "linux")]
 pub mod zfs;
 
+#[cfg(target_os = "linux")]
+pub use btrfs::BtrfsSnapshotHook;
 pub use exec::ExecPostHook;
 pub use loglimit::LogLimitHook;
 pub use working_dir::WorkingDirHook;
@@ -56,6 +63,10 @@ impl HookCtx {
 #[async_trait]
 pub trait JobHook: Send + Sync {
     fn name(&self) -> &str;
+
+    fn fail_on_post_success_error(&self) -> bool {
+        false
+    }
 
     async fn pre_job(&self, _ctx: &mut HookCtx) -> Result<(), HookError> {
         Ok(())

@@ -1,6 +1,6 @@
 # Configuration
 
-The manager and the worker each read a TOML file. Only the supported keys listed below are accepted; unknown keys are rejected, and some Go-only worker features (cgroup enforcement, Btrfs snapshot hooks) are not implemented yet — see [Compatibility](../COMPATIBILITY.md) and the differences at the end.
+The manager and the worker each read a TOML file. Only the supported keys listed below are accepted; unknown keys are rejected, and some Go-only worker features (cgroup enforcement) are not implemented yet — see [Compatibility](../COMPATIBILITY.md) and the differences at the end.
 
 ## manager
 
@@ -60,6 +60,13 @@ The manager and the worker each read a TOML file. Only the supported keys listed
 | `enable` | false | Verifies each mirror's working directory is a mounted ZFS dataset (Linux only; see [snapshot.md](snapshot.md)) |
 | `zpool` | none | Pool or parent dataset shown in setup help messages |
 
+### btrfs_snapshot
+
+| Key | Default | Description |
+|:--:|:--:|:--:|
+| `enable` | false | Uses Btrfs subvolume working directories and atomically swaps snapshots after each success (Linux only; see [snapshot.md](snapshot.md)) |
+| `snapshot_path` | none | Directory holding one published snapshot per mirror unless overridden on the mirror |
+
 ### include
 
 | Key | Description |
@@ -84,6 +91,7 @@ Unset keys take the `[global]` value; mirrors can nest `[[mirrors.mirrors]]` for
 | `log_dir` | from global | As in global |
 | `log_retention` `log_gzip` | from global | Per-mirror overrides for log retention and gzip compression |
 | `role` | `master` | `slave` reports the mirror as a secondary |
+| `snapshot_path` | from `[btrfs_snapshot]` | Per-mirror Btrfs snapshot destination (see [snapshot.md](snapshot.md)) |
 | `env` | none | Extra environment for the sync process |
 | `exec_on_success` `exec_on_failure` | from global | Nonempty list overrides global (empty `[]` falls back to global); runs per attempt |
 | `exec_on_success_extra` `exec_on_failure_extra` | none | Appended after the resolved `exec_on_success` / `exec_on_failure` list |
@@ -122,4 +130,4 @@ The sync process sees `HUSTSYNC_MIRROR_NAME`, `HUSTSYNC_WORKING_DIR`, `HUSTSYNC_
 | Database | bolt, badger, leveldb, redis | redb, redis |
 | Unknown keys | Ignored | Rejected, so a misspelt key cannot silently do nothing |
 | Environment | `TUNASYNC_*` | `HUSTSYNC_*`, plus `TUNASYNC_*` with the same values |
-| Unimplemented features | cgroup, Btrfs snapshot hooks | Not implemented yet; `[cgroup] enable = true` is rejected at startup |
+| Unimplemented features | cgroup enforcement | Not implemented yet; `[cgroup] enable = true` is rejected at startup |

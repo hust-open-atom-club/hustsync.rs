@@ -348,10 +348,15 @@ impl Worker {
         g_cfg: &WorkerConfig,
     ) -> Vec<Arc<dyn hooks::JobHook>> {
         let mut chain: Vec<Arc<dyn hooks::JobHook>> = Vec::new();
-        // Before working_dir, which would turn a missing dataset into a plain directory.
+        // Before working_dir, which would turn a missing dataset or subvolume into a plain directory.
         #[cfg(target_os = "linux")]
-        if let Some(pool) = g_cfg.zpool() {
-            chain.push(Arc::new(hooks::ZfsHook::new(pool)));
+        {
+            if let Some(pool) = g_cfg.zpool() {
+                chain.push(Arc::new(hooks::ZfsHook::new(pool)));
+            }
+            if let Some(snap) = g_cfg.snapshot_path(m_cfg) {
+                chain.push(Arc::new(hooks::BtrfsSnapshotHook::new(snap)));
+            }
         }
         // 1. Built-in: ensure working_dir exists before anything else.
         chain.push(Arc::new(hooks::WorkingDirHook::new()));
@@ -960,6 +965,14 @@ impl Worker {
         new_mirrors: Vec<hustsync_config_parser::MirrorConfig>,
     ) {
         tracing::info!("Reloading mirror configs");
+
+        if let Err(e) = self.cfg.validate_snapshot_mirrors(&new_mirrors) {
+            tracing::error!(
+                "Rejecting mirror reload: invalid snapshot paths under active worker settings: {}",
+                e
+            );
+            return;
+        }
 
         let diff = {
             let old_configs = self.mirror_configs.read().await;
@@ -1570,6 +1583,69 @@ mod tests {
         );
         manager.abort();
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_hooks_run_before_working_dir() {
+        let cfg = WorkerConfig {
+            zfs: Some(hustsync_config_parser::WorkerZfsConfig {
+                enable: Some(true),
+                zpool: Some("tank".into()),
+            }),
+            btrfs_snapshot: Some(hustsync_config_parser::WorkerBtrfsSnapshotConfig {
+                enable: Some(true),
+                snapshot_path: Some("/srv/publish".into()),
+            }),
+            ..WorkerConfig::default()
+        };
+        let hooks = Worker::build_hooks(&command_mirror("m", "true"), &cfg);
+        let names: Vec<_> = hooks.iter().take(3).map(|h| h.name()).collect();
+        assert_eq!(names, ["zfs", "btrfs_snapshot", "working_dir"]);
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_snapshot_collision_under_active_global_root() {
+        let mut a = command_mirror("a", "true");
+        a.mirror_dir = Some("/srv/work/a".into());
+        let cfg = WorkerConfig {
+            btrfs_snapshot: Some(hustsync_config_parser::WorkerBtrfsSnapshotConfig {
+                enable: Some(true),
+                snapshot_path: Some("/srv/publish".into()),
+            }),
+            mirrors: Some(vec![a.clone()]),
+            ..WorkerConfig::default()
+        };
+        let worker = Worker::new(cfg);
+
+        // Mirror b explicitly targets a's active snapshot under the retained global root.
+        let mut b_collide = command_mirror("b", "true");
+        b_collide.mirror_dir = Some("/srv/work/b".into());
+        b_collide.snapshot_path = Some("/srv/publish/a".into());
+        worker
+            .reload_mirror_config(vec![a.clone(), b_collide])
+            .await;
+        assert_eq!(worker.jobs.read().await.len(), 1);
+        assert!(worker.jobs.read().await.contains_key("a"));
+        assert_eq!(worker.mirror_configs.read().await.len(), 1);
+
+        // Mirror b's working directory overlaps a's staging path under the retained global root.
+        let mut b_bad_wdir = command_mirror("b", "true");
+        b_bad_wdir.mirror_dir = Some("/srv/publish/.a.new".into());
+        b_bad_wdir.snapshot_path = Some("/srv/publish/b".into());
+        worker
+            .reload_mirror_config(vec![a.clone(), b_bad_wdir])
+            .await;
+        assert_eq!(worker.jobs.read().await.len(), 1);
+        assert!(worker.jobs.read().await.contains_key("a"));
+
+        // Disjoint working directory and snapshot path succeed.
+        let mut b_ok = command_mirror("b", "true");
+        b_ok.mirror_dir = Some("/srv/work/b".into());
+        b_ok.snapshot_path = Some("/srv/publish/b".into());
+        worker.reload_mirror_config(vec![a, b_ok]).await;
+        assert_eq!(worker.jobs.read().await.len(), 2);
+        assert!(worker.jobs.read().await.contains_key("b"));
     }
 
     fn strings(items: &[&str]) -> Vec<String> {
