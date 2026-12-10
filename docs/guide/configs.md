@@ -1,6 +1,6 @@
 # Configuration
 
-The manager and the worker each read a TOML file. Only the supported keys listed below are accepted; unknown keys are rejected, and some Go-only worker features (Docker wrapping, cgroup enforcement, ZFS/Btrfs hooks) are not implemented yet — see [Compatibility](../COMPATIBILITY.md) and the differences at the end.
+The manager and the worker each read a TOML file. Only the supported keys listed below are accepted; unknown keys are rejected, and some Go-only worker features (ZFS/Btrfs hooks) are not implemented yet — see [Compatibility](../COMPATIBILITY.md) and the differences at the end.
 
 ## manager
 
@@ -53,6 +53,14 @@ The manager and the worker each read a TOML file. Only the supported keys listed
 | `listen_port` | 6000 | Control port |
 | `ssl_cert` `ssl_key` | empty | HTTPS when both are set |
 
+### cgroup
+
+| Key | Default | Description |
+|:--:|:--:|:--:|
+| `enable` | false | Runs each host job in its own memory-limited cgroup (see [cgroup.md](cgroup.md)) |
+| `base_path` | `/sys/fs/cgroup` | Root of the cgroup hierarchy |
+| `group` | empty | Explicit parent cgroup; empty uses the worker's own group |
+
 ### include
 
 | Key | Description |
@@ -81,6 +89,7 @@ Unset keys take the `[global]` value; mirrors can nest `[[mirrors.mirrors]]` for
 | `exec_on_success` `exec_on_failure` | from global | Nonempty list overrides global (empty `[]` falls back to global); runs per attempt |
 | `exec_on_success_extra` `exec_on_failure_extra` | none | Appended after the resolved `exec_on_success` / `exec_on_failure` list |
 | `success_exit_codes` | none | Extra exit codes treated as success |
+| `memory_limit` | none | Memory limit in bytes (e.g. `512M`, `1.5G`); enforced via cgroup when enabled |
 
 The sync process sees `HUSTSYNC_MIRROR_NAME`, `HUSTSYNC_WORKING_DIR`, `HUSTSYNC_UPSTREAM_URL`, `HUSTSYNC_LOG_DIR` and `HUSTSYNC_LOG_FILE`, plus `TUNASYNC_*` with the same values.
 
@@ -115,4 +124,4 @@ The sync process sees `HUSTSYNC_MIRROR_NAME`, `HUSTSYNC_WORKING_DIR`, `HUSTSYNC_
 | Database | bolt, badger, leveldb, redis | redb, redis |
 | Unknown keys | Ignored | Rejected, so a misspelt key cannot silently do nothing |
 | Environment | `TUNASYNC_*` | `HUSTSYNC_*`, plus `TUNASYNC_*` with the same values |
-| Unimplemented features | Docker, cgroup, ZFS/Btrfs hooks | Not implemented yet; `[cgroup] enable = true` is rejected at startup |
+| Unimplemented features | ZFS/Btrfs hooks | Not implemented yet |

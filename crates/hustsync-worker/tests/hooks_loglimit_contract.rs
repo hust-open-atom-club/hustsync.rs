@@ -53,7 +53,11 @@ async fn pre_exec_creates_fresh_file_and_symlink() {
         assert_eq!(target, ctx.log_file);
     }
     #[cfg(not(unix))]
-    assert!(link.is_file(), "non-unix fallback writes a plain file");
+    if let Ok(target) = std::fs::read_link(&link) {
+        assert_eq!(target, ctx.log_file);
+    } else {
+        assert!(link.is_file(), "latest fallback link/file must exist");
+    }
 
     // The env was surfaced with the new log path. HUSTSYNC_LOG_FILE is
     // canonical; TUNASYNC_LOG_FILE remains a legacy alias with the same value.
@@ -167,7 +171,7 @@ async fn post_fail_renames_to_fail_and_updates_symlink() {
     let contents = std::fs::read(&failed).unwrap();
     assert_eq!(contents, b"hello");
 
-    // Symlink points at the .fail file.
+    // Symlink (or hard-link/pointer fallback on non-Unix) points at the .fail file.
     let link = ctx.log_dir.join("latest");
     #[cfg(unix)]
     {
@@ -175,7 +179,15 @@ async fn post_fail_renames_to_fail_and_updates_symlink() {
         assert_eq!(target, failed);
     }
     #[cfg(not(unix))]
-    assert!(link.is_file(), "non-unix fallback writes a plain file");
+    if let Ok(target) = std::fs::read_link(&link) {
+        assert_eq!(target, failed);
+    } else {
+        let body = std::fs::read(&link).unwrap();
+        assert!(
+            body == b"hello" || body == failed.to_string_lossy().as_bytes(),
+            "latest fallback must reflect failed log"
+        );
+    }
 }
 
 fn names(dir: &std::path::Path) -> std::io::Result<Vec<String>> {

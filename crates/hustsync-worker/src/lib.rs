@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub mod cgroup;
 pub mod error;
 pub mod hooks;
 pub mod job;
@@ -203,6 +204,7 @@ pub struct Worker {
     pub manager_tx: mpsc::Sender<JobMessage>,
     pub manager_rx: Mutex<Option<mpsc::Receiver<JobMessage>>>,
     pub semaphore: Arc<Semaphore>,
+    cgroups: Option<Arc<cgroup::Cgroups>>,
     pub running: Arc<std::sync::atomic::AtomicUsize>,
     concurrent: usize,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
@@ -214,8 +216,40 @@ pub struct Worker {
     pub http_client: Option<Client>,
 }
 
+async fn requeue_if_needed(
+    msg: &JobMessage,
+    jobs_handle: &RwLock<HashMap<String, MirrorJob>>,
+    schedule_queue: &Mutex<ScheduleQueue>,
+) {
+    if !msg.schedule {
+        return;
+    }
+    let jobs = jobs_handle.read().await;
+    if let Some(job) = jobs.get(&msg.name)
+        && !matches!(
+            job.state(),
+            job::STATE_PAUSED | job::STATE_DISABLED | job::STATE_HALTING
+        )
+        && let Some(next) = job.next_run(Utc::now())
+    {
+        schedule_queue.lock().await.add_job(next, job.clone());
+    }
+}
+
+fn initial_schedule_time(
+    job: &MirrorJob,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    if job.is_daemon || job.cron.is_none() {
+        Some(now)
+    } else {
+        job.next_run(now)
+    }
+}
+
 impl Worker {
-    pub fn new(mut cfg: WorkerConfig) -> Self {
+    /// Builds the worker; fails when `[cgroup]` is enabled but unusable.
+    pub fn new(mut cfg: WorkerConfig) -> std::io::Result<Self> {
         // Ignore SIGPIPE process-wide: a broken pipe from an rsync (or other)
         // child must not terminate the worker. Providers already observe
         // child exit status and surface errors through ProviderError.
@@ -237,6 +271,19 @@ impl Worker {
 
         let cfg = Arc::new(cfg);
 
+        let worker_name = cfg
+            .global
+            .as_ref()
+            .and_then(|g| g.name.as_deref())
+            .unwrap_or("default");
+        let cgroups = cfg
+            .cgroup
+            .as_ref()
+            .filter(|c| c.enable == Some(true))
+            .map(|c| cgroup::Cgroups::init_for_worker(c, worker_name))
+            .transpose()?
+            .map(Arc::new);
+
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
@@ -252,7 +299,8 @@ impl Worker {
         if let Some(mirrors) = &cfg.mirrors {
             for m_cfg in mirrors {
                 if let Some(name) = &m_cfg.name {
-                    let provider = match Self::create_provider(name, m_cfg, &cfg) {
+                    let provider = match Self::create_provider(name, m_cfg, &cfg, cgroups.as_ref())
+                    {
                         Ok(p) => p,
                         Err(e) => {
                             tracing::error!("Failed to create provider for {}: {}", name, e);
@@ -285,6 +333,7 @@ impl Worker {
             manager_tx,
             manager_rx: Mutex::new(Some(manager_rx)),
             semaphore,
+            cgroups,
             running,
             concurrent,
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
@@ -304,7 +353,7 @@ impl Worker {
             Err(e) => tracing::error!("Error initializing HTTP client: {}", e),
         }
 
-        worker
+        Ok(worker)
     }
 
     async fn fetch_job_status(&self) -> Vec<hustsync_internal::msg::MirrorStatus> {
@@ -337,8 +386,9 @@ impl Worker {
         name: &str,
         m_cfg: &hustsync_config_parser::MirrorConfig,
         g_cfg: &WorkerConfig,
+        cg: Option<&Arc<cgroup::Cgroups>>,
     ) -> Result<Box<dyn MirrorProvider>, provider::ProviderError> {
-        provider::build_provider(name, m_cfg, g_cfg)
+        provider::build_provider(name, m_cfg, g_cfg, cg)
     }
 
     /// Assemble the hook chain for one mirror. Order matters — `pre_*`
@@ -461,12 +511,17 @@ impl Worker {
                     }
                     _ => {
                         job.set_state(crate::job::STATE_NONE);
-                        let base = if job.cron.is_some() {
-                            s.last_update.max(Utc::now())
+                        let next = if job.is_daemon {
+                            Some(Utc::now())
                         } else {
-                            s.last_update
+                            let base = if job.cron.is_some() {
+                                s.last_update.max(Utc::now())
+                            } else {
+                                s.last_update
+                            };
+                            job.next_run(base)
                         };
-                        if let Some(next) = job.next_run(base) {
+                        if let Some(next) = next {
                             queue.add_job(next, job.clone());
                         }
                     }
@@ -474,15 +529,10 @@ impl Worker {
             }
         }
         for (name, _) in unset {
-            if let Some(job) = jobs.get(&name) {
-                let next = if job.cron.is_some() {
-                    job.next_run(Utc::now())
-                } else {
-                    Some(Utc::now())
-                };
-                if let Some(next) = next {
-                    queue.add_job(next, job.clone());
-                }
+            if let Some(job) = jobs.get(&name)
+                && let Some(next) = initial_schedule_time(job, Utc::now())
+            {
+                queue.add_job(next, job.clone());
             }
         }
 
@@ -657,6 +707,7 @@ impl Worker {
                 };
                 let Some(msg) = msg else { break };
                 let (Some(client), Some(manager_cfg)) = (&http_client, &cfg.manager) else {
+                    requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
                     continue;
                 };
 
@@ -713,14 +764,7 @@ impl Worker {
                     tracing::error!("Failed to push status for {} to any manager", msg.name);
                 }
 
-                if msg.schedule {
-                    let jobs = jobs_handle.read().await;
-                    if let Some(job) = jobs.get(&msg.name)
-                        && let Some(next) = job.next_run(Utc::now())
-                    {
-                        schedule_queue.lock().await.add_job(next, job.clone());
-                    }
-                }
+                requeue_if_needed(&msg, &jobs_handle, &schedule_queue).await;
 
                 // Push updated schedule snapshot. Extract jobs first, drop lock before
                 // the network calls to avoid holding the mutex across await points.
@@ -845,7 +889,7 @@ impl Worker {
         m_cfg: &hustsync_config_parser::MirrorConfig,
         initial_state: u32,
     ) -> bool {
-        let provider = match Self::create_provider(name, m_cfg, &self.cfg) {
+        let provider = match Self::create_provider(name, m_cfg, &self.cfg, self.cgroups.as_ref()) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!("Failed to create provider for {}: {}", name, e);
@@ -874,12 +918,7 @@ impl Worker {
                 crate::job::STATE_NONE
             };
             job.set_state(resolved);
-            let next = if job.cron.is_some() {
-                job.next_run(chrono::Utc::now())
-            } else {
-                Some(chrono::Utc::now())
-            };
-            if let Some(next) = next {
+            if let Some(next) = initial_schedule_time(&job, chrono::Utc::now()) {
                 self.schedule_queue.lock().await.add_job(next, job.clone());
             }
         }
@@ -1096,6 +1135,7 @@ mod tests {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: tokio::time::Duration::from_secs(60),
             cron: None,
+            is_daemon: false,
         };
         (job, rx)
     }
@@ -1204,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn reload_unchanged_mirror_keeps_existing_job() {
         let mirror = command_mirror("archlinux", "true");
-        let worker = Worker::new(worker_with_mirrors(vec![mirror.clone()]));
+        let worker = Worker::new(worker_with_mirrors(vec![mirror.clone()])).unwrap();
         let before_state = {
             let jobs = worker.jobs.read().await;
             Arc::clone(&jobs.get("archlinux").unwrap().state)
@@ -1224,7 +1264,7 @@ mod tests {
     #[tokio::test]
     async fn reload_changed_mirror_rebuilds_existing_job() {
         let mirror = command_mirror("archlinux", "true");
-        let worker = Worker::new(worker_with_mirrors(vec![mirror]));
+        let worker = Worker::new(worker_with_mirrors(vec![mirror])).unwrap();
         let before_state = {
             let jobs = worker.jobs.read().await;
             Arc::clone(&jobs.get("archlinux").unwrap().state)
@@ -1247,7 +1287,7 @@ mod tests {
     async fn register_worker_broadcasts_to_all_manager_bases() {
         let (manager_a, log_a, handle_a) = spawn_recording_manager().await;
         let (manager_b, log_b, handle_b) = spawn_recording_manager().await;
-        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b]));
+        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b])).unwrap();
 
         worker.register_worker().await;
 
@@ -1262,7 +1302,7 @@ mod tests {
     async fn relay_broadcasts_status_and_schedule_to_all_manager_bases() {
         let (manager_a, log_a, handle_a) = spawn_recording_manager().await;
         let (manager_b, log_b, handle_b) = spawn_recording_manager().await;
-        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b]));
+        let worker = Worker::new(worker_config_with_managers(vec![manager_a, manager_b])).unwrap();
 
         let (job, _rx) = make_mirror_job("archlinux");
         worker
@@ -1338,7 +1378,7 @@ mod tests {
             ..cfg.server.unwrap_or_default()
         });
         cfg.mirrors = Some(vec![command_mirror("slow", "sleep 30")]);
-        let worker = Arc::new(Worker::new(cfg));
+        let worker = Arc::new(Worker::new(cfg)?);
         let run = tokio::spawn({
             let w = Arc::clone(&worker);
             async move { w.run().await }
@@ -1422,7 +1462,7 @@ mod tests {
             command_mirror("slow", "sleep 30"),
             command_mirror("stopped", "sleep 30"),
         ]);
-        let worker = Arc::new(Worker::new(cfg));
+        let worker = Arc::new(Worker::new(cfg)?);
         let run = tokio::spawn({
             let w = Arc::clone(&worker);
             async move { w.run().await }
@@ -1507,7 +1547,7 @@ mod tests {
             command_mirror("slow", "sleep 30"),
             command_mirror("queued", "sleep 30"),
         ]);
-        let worker = Arc::new(Worker::new(cfg));
+        let worker = Arc::new(Worker::new(cfg)?);
         let run = tokio::spawn({
             let w = Arc::clone(&worker);
             async move { w.run().await }
@@ -1698,6 +1738,77 @@ mod tests {
             .filter(|n| n.starts_with("m_") && n.ends_with(".log"))
             .count();
         assert_eq!(kept, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resident_job_ignores_cron_on_initial_and_reload_schedule()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let mirror_dir = tmp.path().join("mirrors");
+        let log_dir = tmp.path().join("logs");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&mirror_dir)?;
+        std::fs::create_dir_all(&log_dir)?;
+        std::fs::create_dir_all(&src_dir)?;
+
+        let cron: hustsync_config_parser::Cron = "0 0 1 1 *".parse()?;
+        let now = chrono::Utc::now();
+        let next_cron = cron
+            .find_next_occurrence(&now.with_timezone(&chrono::Local), false)?
+            .to_utc();
+        assert!(next_cron - now > chrono::TimeDelta::hours(12));
+
+        let m_cfg = MirrorConfig {
+            name: Some("edge".into()),
+            provider: Some("lsyncd".into()),
+            upstream: Some(src_dir.to_string_lossy().into_owned()),
+            mirror_dir: Some(mirror_dir.to_string_lossy().into_owned()),
+            log_dir: Some(log_dir.to_string_lossy().into_owned()),
+            cron: Some(cron.clone()),
+            ..MirrorConfig::default()
+        };
+
+        let w_cfg = WorkerConfig {
+            global: Some(WorkerGlobalConfig {
+                name: Some("resident-cron-test".into()),
+                mirror_dir: Some(mirror_dir.to_string_lossy().into_owned()),
+                log_dir: Some(log_dir.to_string_lossy().into_owned()),
+                ..WorkerGlobalConfig::default()
+            }),
+            ..WorkerConfig::default()
+        };
+
+        let worker = Worker::new(w_cfg)?;
+        let (mut daemon_job, _rx) = make_mirror_job("initial");
+        daemon_job.cron = Some(cron);
+        daemon_job.is_daemon = true;
+        worker
+            .jobs
+            .write()
+            .await
+            .insert("initial".into(), daemon_job);
+
+        worker.bootstrap_queue(Vec::new()).await;
+        assert!(
+            worker
+                .spawn_mirror_from_cfg("edge", &m_cfg, crate::job::STATE_NONE)
+                .await
+        );
+
+        let jobs = worker.schedule_queue.lock().await.get_jobs();
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::seconds(10);
+        for name in ["initial", "edge"] {
+            let scheduled = jobs
+                .iter()
+                .find(|info| info.job_name == name)
+                .ok_or_else(|| format!("missing scheduled job {name}"))?;
+            assert!(
+                scheduled.next_scheduled <= deadline,
+                "{name} waited for cron {} instead of running now",
+                scheduled.next_scheduled
+            );
+        }
         Ok(())
     }
 }

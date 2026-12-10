@@ -75,7 +75,7 @@ The compose image already has this link.
 | Item | What to do |
 |:--:|:--:|
 | Manager | Set `files.db_type` to `redb` and point `files.db_file` at a new writable file (keep the old Bolt file; Bolt data is not migrated and status fills in on the workers' next reports) |
-| Worker config | Reuse the supported keys listed in [configs.md](configs.md); disable or remove `[cgroup] enable = true` (rejected by startup validation until cgroup support lands) and remove any unknown or unsupported keys (rejected by strict loading). Parsed-but-unused fields (such as `memory_limit` without cgroup support) have no runtime effect |
+| Worker config | Reuse the supported keys listed in [configs.md](configs.md) and remove any unknown or unsupported keys (rejected by strict loading) |
 | Sync scripts | `TUNASYNC_*` variables are still provided |
 
 During parallel migration on the same host, give the hustsync manager a distinct `server.addr`/`server.port`, point the hustsync worker's `manager.api_base`/`api_base_list` at it, and set distinct `global.mirror_dir` (plus any per-mirror `mirror_dir`), `global.log_dir`, and `server.listen_port` so the two stacks never share ports or mirror trees. Compare both `/jobs` before switching.

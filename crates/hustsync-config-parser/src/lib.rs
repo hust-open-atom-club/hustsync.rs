@@ -230,7 +230,7 @@ impl Default for WorkerCgroupConfig {
         WorkerCgroupConfig {
             enable: Some(false),
             base_path: Some("/sys/fs/cgroup".into()),
-            group: Some("hustsync".into()),
+            group: None,
         }
     }
 }
@@ -305,6 +305,9 @@ pub struct MirrorConfig {
     pub docker_image: Option<String>,
     pub docker_volumes: Option<Vec<String>>,
     pub docker_options: Option<Vec<String>>,
+    pub fpsync_options: Option<Vec<String>>,
+    pub lsyncd_options: Option<Vec<String>>,
+    pub ftpsync_conf: Option<Vec<String>>,
     pub success_exit_codes: Option<Vec<i32>>,
     pub rsync_success_exit_codes: Option<Vec<i32>>,
     /// Nested child mirrors. Children inherit unset fields from this parent.
@@ -360,6 +363,9 @@ impl Default for MirrorConfig {
             docker_image: None,
             docker_volumes: None,
             docker_options: None,
+            fpsync_options: None,
+            lsyncd_options: None,
+            ftpsync_conf: None,
             success_exit_codes: None,
             rsync_success_exit_codes: None,
             mirrors: None,
@@ -455,6 +461,9 @@ struct LenientMirrorConfig {
     docker_image: Option<String>,
     docker_volumes: Option<Vec<String>>,
     docker_options: Option<Vec<String>>,
+    fpsync_options: Option<Vec<String>>,
+    lsyncd_options: Option<Vec<String>>,
+    ftpsync_conf: Option<Vec<String>>,
     success_exit_codes: Option<Vec<i32>>,
     rsync_success_exit_codes: Option<Vec<i32>>,
     #[serde(default)]
@@ -497,6 +506,9 @@ impl From<LenientMirrorConfig> for MirrorConfig {
             docker_image: l.docker_image,
             docker_volumes: l.docker_volumes,
             docker_options: l.docker_options,
+            fpsync_options: l.fpsync_options,
+            lsyncd_options: l.lsyncd_options,
+            ftpsync_conf: l.ftpsync_conf,
             success_exit_codes: l.success_exit_codes,
             rsync_success_exit_codes: l.rsync_success_exit_codes,
             mirrors: l
@@ -778,6 +790,9 @@ fn merge_from_parent(child: &mut MirrorConfig, parent: &MirrorConfig) {
         docker_image,
         docker_volumes,
         docker_options,
+        fpsync_options,
+        lsyncd_options,
+        ftpsync_conf,
         success_exit_codes,
         rsync_success_exit_codes,
     );
@@ -847,18 +862,6 @@ fn contains_unbracketed_ipv6(upstream: &str) -> bool {
 /// 4. `size_pattern`, when set, must compile and have exactly one capture group.
 /// 5. `stage1_profile`, when set, must be one of the known profiles.
 pub fn validate_worker_config(cfg: &WorkerConfig) -> Result<(), ConfigError> {
-    if cfg
-        .cgroup
-        .as_ref()
-        .and_then(|cgroup| cgroup.enable)
-        .unwrap_or(false)
-    {
-        return Err(ConfigError::UnsupportedField {
-            field: "cgroup.enable".into(),
-            tracked_in: "parity-checklist: Cgroup enforcement parity",
-        });
-    }
-
     if cfg.global.as_ref().and_then(|g| g.log_retention) == Some(0) {
         return Err(ConfigError::InvalidValue {
             field: "global.log_retention".into(),
@@ -898,9 +901,38 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
     let provider = mirror.provider.as_deref().unwrap_or("rsync");
     let is_rsync_family = matches!(provider, "rsync" | "two-stage-rsync");
 
+    if provider == "ftpsync" {
+        let upstream = mirror.upstream.as_deref().unwrap_or_default();
+        let remote = upstream
+            .strip_prefix("rsync://")
+            .map_or_else(|| upstream.split_once("::"), |r| r.split_once('/'));
+        if !remote
+            .is_some_and(|(host, path)| !host.is_empty() && !path.trim_matches('/').is_empty())
+        {
+            return Err(ConfigError::InvalidValue {
+                field: format!("mirrors.{label}.upstream"),
+                reason: format!(
+                    "ftpsync needs `rsync://host/path/` or `host::path`, got `{upstream}`"
+                ),
+            });
+        }
+    }
+
+    if matches!(provider, "fpsync" | "lsyncd")
+        && mirror.upstream.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(ConfigError::InvalidValue {
+            field: format!("mirrors.{label}.upstream"),
+            reason: format!(
+                "{provider} needs an upstream: a local path to pull from, or a target to push to"
+            ),
+        });
+    }
+
     if is_rsync_family {
         if let Some(upstream) = mirror.upstream.as_deref() {
-            if !upstream.ends_with('/') {
+            let has_sep = upstream.ends_with('/') || (cfg!(windows) && upstream.ends_with('\\'));
+            if !has_sep {
                 return Err(ConfigError::InvalidValue {
                     field: format!("mirrors.{label}.upstream"),
                     reason: format!("rsync upstream must end with `/`, e.g. `{upstream}/`"),

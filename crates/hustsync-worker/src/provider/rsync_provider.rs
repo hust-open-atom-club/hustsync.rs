@@ -10,8 +10,9 @@ use hustsync_internal::util::translate_rsync_exit_status;
 
 use super::{
     BASE_RSYNC_ARGS, CommonProviderConfig, MirrorProvider, ProviderError, ProviderType, RunContext,
-    arm_cancel, fire_cancel, impl_provider_getters, log_provider_failure, prepare_cancellable,
-    resolve_log_file, rsync_env, run_child_with_cancellation, store_rsync_data_size,
+    arm_cancel, command_cancellable, fire_cancel, impl_provider_getters, log_provider_failure,
+    prepare_cancellable, resolve_log_file, rsync_env, rsync_path, run_child_with_cancellation,
+    store_rsync_data_size,
 };
 
 pub struct RsyncProviderConfig {
@@ -40,7 +41,9 @@ pub struct RsyncProvider {
 
 impl RsyncProvider {
     pub fn new(mut config: RsyncProviderConfig) -> Result<Self, ProviderError> {
-        if !config.common.upstream_url.ends_with('/') {
+        let has_sep = config.common.upstream_url.ends_with('/')
+            || (cfg!(windows) && config.common.upstream_url.ends_with('\\'));
+        if !has_sep {
             return Err(ProviderError::Config(
                 "rsync upstream URL should end with /".into(),
             ));
@@ -97,8 +100,14 @@ impl RsyncProvider {
         }
 
         let mut args = options;
-        args.push(self.config.common.upstream_url.clone());
-        args.push(self.config.common.working_dir.clone());
+        args.push(rsync_path(
+            &self.config.command,
+            &self.config.common.upstream_url,
+        ));
+        args.push(rsync_path(
+            &self.config.command,
+            &self.config.common.working_dir,
+        ));
 
         args
     }
@@ -143,7 +152,10 @@ impl MirrorProvider for RsyncProvider {
 
         let common = &self.config.common;
         let (run_cancel, _cancel_guard) = arm_cancel(&self.active_cancel, &ctx.cancel);
-        prepare_cancellable(common, &run_cancel).await?;
+        if let Err(err) = prepare_cancellable(common, &run_cancel).await {
+            self.running_pgid.store(0, Ordering::Release);
+            return Err(err);
+        }
         let env = rsync_env(
             common,
             self.config.username.as_ref(),
@@ -151,25 +163,31 @@ impl MirrorProvider for RsyncProvider {
             &effective_log_file,
             &ctx.env,
         );
-        let mut cmd = common.runner.command(
+        let mut cmd = match command_cancellable(
+            common,
             &self.config.command,
             &self.build_args(),
             common.job(&effective_log_file, &env),
-        )?;
+            &run_cancel,
+        )
+        .await
+        {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.running_pgid.store(0, Ordering::Release);
+                return Err(err);
+            }
+        };
         cmd.stdout(Stdio::from(std_out_log))
             .stderr(Stdio::from(std_err_log));
 
-        if run_cancel.is_cancelled() {
-            return Err(ProviderError::Terminated);
-        }
-
         tracing::info!("Starting rsync provider for {}", self.config.common.name);
 
-        let mut spawned_child = match cmd.spawn() {
+        let mut spawned_child = match super::spawn_checked(&mut cmd, &run_cancel, common).await {
             Ok(child) => child,
             Err(err) => {
                 self.running_pgid.store(0, Ordering::Release);
-                return Err(ProviderError::Io(err));
+                return Err(err);
             }
         };
 
