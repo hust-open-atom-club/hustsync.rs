@@ -8,6 +8,7 @@ Determine authorization from the current task: local edits, local commits, pushe
 
 ## Code Review Rules
 
+- Before opening or updating a PR for a substantive change, run an independent read-only review covering Correctness and Simplification under the [review guide](.agents/REVIEW.md#independent-review) in a fresh context or subagent when the host supports delegation. If the host cannot delegate, perform an explicit self-review pass covering both [Correctness and Simplification](.agents/REVIEW.md#correctness-and-simplification) and state `author self-review only (no independent review)` in the PR's `Review and Follow-Up Items` section.
 - Choose review questions from the actual diff. Follow the affected behavior through its callers and consumers using the relevant [technical scope](docs/README.md#technical-scope).
 - Verify the guarantee implied by a name at the point where the effect occurs. For example, trace a stop request through process exit when the caller needs to reuse the resource.
 - Examine changes for avoidable work and complexity. Apply the [finding and publication criteria](.agents/REVIEW.md#reporting-findings) when proposing a simplification.
