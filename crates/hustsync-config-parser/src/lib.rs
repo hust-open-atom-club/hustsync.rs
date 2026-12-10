@@ -239,7 +239,7 @@ impl Default for WorkerCgroupConfig {
         WorkerCgroupConfig {
             enable: Some(false),
             base_path: Some("/sys/fs/cgroup".into()),
-            group: Some("hustsync".into()),
+            group: None,
         }
     }
 }
@@ -895,18 +895,6 @@ fn contains_unbracketed_ipv6(upstream: &str) -> bool {
 /// 4. `size_pattern`, when set, must compile and have exactly one capture group.
 /// 5. `stage1_profile`, when set, must be one of the known profiles.
 pub fn validate_worker_config(cfg: &WorkerConfig) -> Result<(), ConfigError> {
-    if cfg
-        .cgroup
-        .as_ref()
-        .and_then(|cgroup| cgroup.enable)
-        .unwrap_or(false)
-    {
-        return Err(ConfigError::UnsupportedField {
-            field: "cgroup.enable".into(),
-            tracked_in: "parity-checklist: Cgroup enforcement parity",
-        });
-    }
-
     snapshot::validate(cfg)?;
 
     if cfg.global.as_ref().and_then(|g| g.log_retention) == Some(0) {

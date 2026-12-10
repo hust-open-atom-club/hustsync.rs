@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -14,6 +17,8 @@ use nix::unistd::Pid;
 
 use hustsync_config_parser::{MirrorConfig, WorkerConfig};
 use hustsync_internal::util::{expand_tilde, format_path};
+
+use crate::cgroup::Cgroups;
 
 use self::cmd_provider::{CmdProvider, CmdProviderConfig};
 use self::rsync_provider::{RsyncProvider, RsyncProviderConfig};
@@ -165,6 +170,30 @@ pub(crate) async fn prepare_cancellable_with(
                 return Err(ProviderError::Terminated);
             }
             Ok(())
+        }
+    }
+}
+
+pub(crate) async fn command_cancellable(
+    common: &CommonProviderConfig,
+    prog: &str,
+    args: &[String],
+    job: runner::Job<'_>,
+    cancel: &CancellationToken,
+) -> Result<PreparedCommand, ProviderError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = common.runner.finish_after_cancel(&common.name).await;
+            Err(ProviderError::Terminated)
+        }
+        res = common.runner.command(prog, args, job) => {
+            let cmd = res?;
+            if cancel.is_cancelled() {
+                let _ = common.runner.finish_after_cancel(&common.name).await;
+                return Err(ProviderError::Terminated);
+            }
+            Ok(cmd)
         }
     }
 }
@@ -421,6 +450,25 @@ impl Drop for PgidGuard<'_> {
     }
 }
 
+/// Checks cancellation before spawning and cleans up runner resources if spawn or cancel fails.
+pub(crate) async fn spawn_checked(
+    cmd: &mut PreparedCommand,
+    cancel: &CancellationToken,
+    common: &CommonProviderConfig,
+) -> Result<tokio::process::Child, ProviderError> {
+    if cancel.is_cancelled() {
+        let _ = common.runner.finish_after_cancel(&common.name).await;
+        return Err(ProviderError::Terminated);
+    }
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(err) => {
+            let _ = common.runner.finish(&common.name).await;
+            Err(ProviderError::Io(err))
+        }
+    }
+}
+
 async fn finish_after_cancel_logged_with(
     common: &CommonProviderConfig,
     docker_bin: &Path,
@@ -493,11 +541,14 @@ async fn handle_child_exit_with(
         finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
         return Err(ProviderError::Terminated);
     }
-    common
+    let oom = common
         .runner
         .finish_with(&common.name, docker_bin, timeouts, false)
         .await?;
-    res.map_err(ProviderError::Io)
+    match res {
+        Ok(_) if oom => Err(ProviderError::OutOfMemory),
+        res => res.map_err(ProviderError::Io),
+    }
 }
 
 pub(crate) async fn run_child_with_cancellation_with(
@@ -561,6 +612,8 @@ pub enum ProviderError {
     AlreadyRunning,
     #[error("terminated by operator")]
     Terminated,
+    #[error("killed by the OOM killer, memory_limit exceeded")]
+    OutOfMemory,
     #[error("config: {0}")]
     Config(String),
 }
@@ -629,6 +682,7 @@ pub fn build_provider(
     name: &str,
     m_cfg: &MirrorConfig,
     g_cfg: &WorkerConfig,
+    cg: Option<&Arc<Cgroups>>,
 ) -> Result<Box<dyn MirrorProvider>, ProviderError> {
     let global = g_cfg.global.as_ref();
 
@@ -723,6 +777,7 @@ pub fn build_provider(
 
     let runner = Runner::new(
         g_cfg.docker.as_ref(),
+        cg,
         m_cfg,
         g_cfg.global.as_ref().and_then(|g| g.name.as_deref()),
     );

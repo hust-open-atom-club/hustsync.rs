@@ -9,6 +9,7 @@
 - [Configuration examples](example/): check paths, mirror sources, and the runtime environment before use; these are not deployment certification.
 - [Docker guide](guide/docker.md): running mirror syncs inside containers.
 - [Snapshot guide](guide/snapshot.md): verifying ZFS datasets before syncing.
+- [Cgroup guide](guide/cgroup.md): per-job memory limits, leftover cleanup and OOM detection.
 
 ## Technical Scope
 
