@@ -317,6 +317,7 @@ pub struct MirrorConfig {
     /// Where `[btrfs_snapshot]` puts this mirror's snapshot; not inherited, as children sharing it would overwrite each other.
     pub snapshot_path: Option<String>,
     pub fpsync_options: Option<Vec<String>>,
+    pub lsyncd_options: Option<Vec<String>>,
     pub ftpsync_conf: Option<Vec<String>>,
     pub success_exit_codes: Option<Vec<i32>>,
     pub rsync_success_exit_codes: Option<Vec<i32>>,
@@ -375,6 +376,7 @@ impl Default for MirrorConfig {
             docker_options: None,
             snapshot_path: None,
             fpsync_options: None,
+            lsyncd_options: None,
             ftpsync_conf: None,
             success_exit_codes: None,
             rsync_success_exit_codes: None,
@@ -505,6 +507,7 @@ struct LenientMirrorConfig {
     docker_options: Option<Vec<String>>,
     snapshot_path: Option<String>,
     fpsync_options: Option<Vec<String>>,
+    lsyncd_options: Option<Vec<String>>,
     ftpsync_conf: Option<Vec<String>>,
     success_exit_codes: Option<Vec<i32>>,
     rsync_success_exit_codes: Option<Vec<i32>>,
@@ -550,6 +553,7 @@ impl From<LenientMirrorConfig> for MirrorConfig {
             docker_options: l.docker_options,
             snapshot_path: l.snapshot_path,
             fpsync_options: l.fpsync_options,
+            lsyncd_options: l.lsyncd_options,
             ftpsync_conf: l.ftpsync_conf,
             success_exit_codes: l.success_exit_codes,
             rsync_success_exit_codes: l.rsync_success_exit_codes,
@@ -835,6 +839,7 @@ fn merge_from_parent(child: &mut MirrorConfig, parent: &MirrorConfig) {
         docker_volumes,
         docker_options,
         fpsync_options,
+        lsyncd_options,
         ftpsync_conf,
         success_exit_codes,
         rsync_success_exit_codes,
@@ -963,7 +968,9 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
         }
     }
 
-    if provider == "fpsync" && mirror.upstream.as_deref().is_none_or(str::is_empty) {
+    if matches!(provider, "fpsync" | "lsyncd")
+        && mirror.upstream.as_deref().is_none_or(str::is_empty)
+    {
         return Err(ConfigError::InvalidValue {
             field: format!("mirrors.{label}.upstream"),
             reason: format!(

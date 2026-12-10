@@ -152,6 +152,7 @@ fn worker_config(
             docker_options: None,
             snapshot_path: None,
             fpsync_options: None,
+            lsyncd_options: None,
             ftpsync_conf: None,
             success_exit_codes: None,
             rsync_success_exit_codes: None,
