@@ -193,9 +193,15 @@ impl Runner {
                 (cmd, None)
             }
         };
-        cmd.args(args).current_dir(job.dir);
+        cmd.args(args)
+            .current_dir(job.dir)
+            .stdin(std::process::Stdio::null());
+        // A session of its own keeps the job off the worker's terminal, so shells like fpsync never stop on SIGTTOU.
         #[cfg(unix)]
-        cmd.process_group(0);
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into));
+        }
         Ok(PreparedCommand {
             cmd,
             _env_file: env_file,

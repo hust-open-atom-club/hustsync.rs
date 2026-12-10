@@ -316,6 +316,7 @@ pub struct MirrorConfig {
     pub docker_options: Option<Vec<String>>,
     /// Where `[btrfs_snapshot]` puts this mirror's snapshot; not inherited, as children sharing it would overwrite each other.
     pub snapshot_path: Option<String>,
+    pub fpsync_options: Option<Vec<String>>,
     pub success_exit_codes: Option<Vec<i32>>,
     pub rsync_success_exit_codes: Option<Vec<i32>>,
     /// Nested child mirrors. Children inherit unset fields from this parent.
@@ -372,6 +373,7 @@ impl Default for MirrorConfig {
             docker_volumes: None,
             docker_options: None,
             snapshot_path: None,
+            fpsync_options: None,
             success_exit_codes: None,
             rsync_success_exit_codes: None,
             mirrors: None,
@@ -500,6 +502,7 @@ struct LenientMirrorConfig {
     docker_volumes: Option<Vec<String>>,
     docker_options: Option<Vec<String>>,
     snapshot_path: Option<String>,
+    fpsync_options: Option<Vec<String>>,
     success_exit_codes: Option<Vec<i32>>,
     rsync_success_exit_codes: Option<Vec<i32>>,
     #[serde(default)]
@@ -543,6 +546,7 @@ impl From<LenientMirrorConfig> for MirrorConfig {
             docker_volumes: l.docker_volumes,
             docker_options: l.docker_options,
             snapshot_path: l.snapshot_path,
+            fpsync_options: l.fpsync_options,
             success_exit_codes: l.success_exit_codes,
             rsync_success_exit_codes: l.rsync_success_exit_codes,
             mirrors: l
@@ -826,6 +830,7 @@ fn merge_from_parent(child: &mut MirrorConfig, parent: &MirrorConfig) {
         docker_image,
         docker_volumes,
         docker_options,
+        fpsync_options,
         success_exit_codes,
         rsync_success_exit_codes,
     );
@@ -935,6 +940,15 @@ fn validate_mirror(mirror: &MirrorConfig, label: &str) -> Result<(), ConfigError
 
     let provider = mirror.provider.as_deref().unwrap_or("rsync");
     let is_rsync_family = matches!(provider, "rsync" | "two-stage-rsync");
+
+    if provider == "fpsync" && mirror.upstream.as_deref().is_none_or(str::is_empty) {
+        return Err(ConfigError::InvalidValue {
+            field: format!("mirrors.{label}.upstream"),
+            reason: format!(
+                "{provider} needs an upstream: a local path to pull from, or a target to push to"
+            ),
+        });
+    }
 
     if is_rsync_family {
         if let Some(upstream) = mirror.upstream.as_deref() {
