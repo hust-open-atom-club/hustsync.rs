@@ -25,7 +25,8 @@ The ctl configuration order is built-in defaults, `/etc/hustsync/ctl.conf`, `$HO
 - ctl `list --format` uses Tera with simple replacement of Go-style field prefixes. This does not establish Go template syntax compatibility; template syntax and output require separate comparison.
 - This project uses a Rust workspace and redb as its default storage. A Redis adapter exists; `db_file` is a connection URL for Redis. There is no evidence of Go database-file migration or storage binary compatibility.
 - `HUSTSYNC_*` is the project's canonical naming, with `TUNASYNC_*` aliases retained. This is an explicit local naming choice. `api_base_list` is a local configuration entry point with reads from the first address and broadcast writes, not a validated HA protocol.
-- cgroup enforcement, ZFS hooks, and Btrfs snapshot hooks are unimplemented. Worker semantic validation rejects `cgroup.enable = true`.
+- cgroup enforcement and Btrfs snapshot hooks are unimplemented. Worker semantic validation rejects `cgroup.enable = true`.
+- `[zfs]` verifies that each mirror's working directory is a mounted ZFS dataset root before syncing (Linux only; rejected by worker config validation on non-Linux targets).
 - `cron` schedules a mirror by local-time cron expression as an alternative to `interval`.
 - Manager `/metrics` exports the families listed in [METRICS.md](METRICS.md): `hustsync_mirrors`, `hustsync_mirror_status`, `hustsync_mirror_state` (numeric `SyncStatus` index), `hustsync_mirror_last_success_timestamp_seconds`, `hustsync_mirror_sync_duration_seconds`, `hustsync_syncs_total`, `hustsync_workers`, `hustsync_workers_online`, and `hustsync_worker_up` (any HTTP response counts as up).
 - Worker `/metrics` exports `hustsync_worker_jobs`, `hustsync_worker_jobs_running`, `hustsync_worker_jobs_queued`, and `hustsync_worker_concurrency`.

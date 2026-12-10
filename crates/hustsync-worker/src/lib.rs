@@ -348,6 +348,11 @@ impl Worker {
         g_cfg: &WorkerConfig,
     ) -> Vec<Arc<dyn hooks::JobHook>> {
         let mut chain: Vec<Arc<dyn hooks::JobHook>> = Vec::new();
+        // Before working_dir, which would turn a missing dataset into a plain directory.
+        #[cfg(target_os = "linux")]
+        if let Some(pool) = g_cfg.zpool() {
+            chain.push(Arc::new(hooks::ZfsHook::new(pool)));
+        }
         // 1. Built-in: ensure working_dir exists before anything else.
         chain.push(Arc::new(hooks::WorkingDirHook::new()));
         // 2. Built-in: rotate and stamp the log file before the provider
@@ -1699,5 +1704,24 @@ mod tests {
             .count();
         assert_eq!(kept, 2);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_hooks_places_zfs_before_working_dir() {
+        let g_cfg = WorkerConfig {
+            zfs: Some(hustsync_config_parser::WorkerZfsConfig {
+                enable: Some(true),
+                zpool: Some("tank/m".into()),
+            }),
+            ..Default::default()
+        };
+        let m_cfg = MirrorConfig {
+            name: Some("m".into()),
+            ..Default::default()
+        };
+        let chain = Worker::build_hooks(&m_cfg, &g_cfg);
+        let names: Vec<&str> = chain.iter().map(|h| h.name()).collect();
+        assert_eq!(names, vec!["zfs", "working_dir", "loglimit"]);
     }
 }
