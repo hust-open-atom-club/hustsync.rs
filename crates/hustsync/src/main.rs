@@ -264,7 +264,7 @@ async fn start_worker(
 
     info!("Initializing HustSync Worker...");
 
-    let worker = Arc::new(Worker::new(config));
+    let worker = Arc::new(Worker::new(config).context("initialize worker")?);
 
     // A signal or a service stop cancels the exit token; the worker's own shutdown path cleans up.
     let exit_token = worker.exit_token.clone();
