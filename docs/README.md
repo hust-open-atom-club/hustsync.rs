@@ -8,6 +8,7 @@
 - [User guides](guide/get_started.md): operational guides and configuration reference.
 - [Configuration examples](example/): check paths, mirror sources, and the runtime environment before use; these are not deployment certification.
 - [Docker guide](guide/docker.md): running mirror syncs inside containers.
+- [Snapshot guide](guide/snapshot.md): verifying ZFS datasets before syncing.
 
 ## Technical Scope
 
