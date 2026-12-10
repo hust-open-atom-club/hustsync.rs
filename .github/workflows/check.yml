@@ -59,12 +59,13 @@ jobs:
       - run: cargo test --locked -p hustsync-worker --lib
 
   changes:
-    # Not required for the merge queue; gates the compose smoke job so it only
-    # runs when the deploy stack may have changed.
+    # Not required for the merge queue; gates optional smoke jobs so they only
+    # run when relevant files may have changed.
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-26.04
     outputs:
       deploy: ${{ steps.filter.outputs.deploy }}
+      snapshot: ${{ steps.filter.outputs.snapshot }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v3
@@ -73,6 +74,16 @@ jobs:
           filters: |
             deploy:
               - 'deploy/**'
+              - '.github/workflows/check.yml'
+            snapshot:
+              - 'crates/hustsync-config-parser/src/snapshot.rs'
+              - 'crates/hustsync-config-parser/src/lib.rs'
+              - 'crates/hustsync-worker/src/lib.rs'
+              - 'crates/hustsync-worker/src/job.rs'
+              - 'crates/hustsync-worker/src/hooks/mod.rs'
+              - 'crates/hustsync-worker/src/hooks/zfs.rs'
+              - 'crates/hustsync-worker/src/hooks/btrfs.rs'
+              - 'crates/hustsync-worker/tests/snapshot_root.rs'
               - '.github/workflows/check.yml'
 
   # Informational smoke test of the compose stack; runs only when deploy files
@@ -95,3 +106,28 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f deploy/compose/compose.yaml -p ci-smoke down -v
+
+  snapshot:
+    needs: changes
+    if: "!cancelled() && (github.event_name == 'merge_group' || (needs.changes.result == 'success' && needs.changes.outputs.snapshot == 'true'))"
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: A Btrfs loop mount and a ZFS pool on a file
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq btrfs-progs zfsutils-linux
+          truncate -s 512M "$RUNNER_TEMP/btrfs.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs.img"
+          sudo mkdir -p /mnt/btrfs
+          sudo mount -o loop "$RUNNER_TEMP/btrfs.img" /mnt/btrfs
+          truncate -s 256M "$RUNNER_TEMP/zfs.img"
+          sudo zpool create hstest "$RUNNER_TEMP/zfs.img"
+          sudo zfs create -o mountpoint=/mnt/zfs hstest/debian
+      - name: Snapshot hooks, as root
+        run: |
+          bin=$(cargo test --locked -p hustsync-worker --test snapshot_root --no-run --message-format=json |
+            jq -r 'select(.executable != null and .target.name == "snapshot_root") | .executable')
+          sudo env HUSTSYNC_REQUIRE_MOUNTS=1 HUSTSYNC_BTRFS=/mnt/btrfs HUSTSYNC_ZFS=/mnt/zfs "$bin" --ignored --test-threads=1
