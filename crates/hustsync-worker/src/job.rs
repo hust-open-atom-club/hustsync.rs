@@ -49,11 +49,16 @@ pub struct MirrorJob {
     pub disabled: Arc<tokio::sync::Notify>,
     pub interval: Duration,
     pub cron: Option<hustsync_config_parser::Cron>,
+    pub is_daemon: bool,
 }
 
 impl MirrorJob {
-    /// When the job runs next after `after`: the cron schedule if set, else `after + interval`.
+    /// When the job runs next after `after`: `after + interval` for resident daemon jobs,
+    /// else the cron schedule if set, else `after + interval`.
     pub fn next_run(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.is_daemon {
+            return Some(after + self.interval);
+        }
         let Some(cron) = &self.cron else {
             return Some(after + self.interval);
         };
@@ -140,6 +145,7 @@ impl JobActor {
 
         let name: Box<str> = name.into_boxed_str();
 
+        let is_daemon = provider.daemon();
         let job = MirrorJob {
             name: name.clone(),
             tx,
@@ -147,6 +153,7 @@ impl JobActor {
             disabled: Arc::clone(&disabled),
             interval,
             cron: None,
+            is_daemon,
         };
 
         let actor = JobActor {
@@ -285,8 +292,8 @@ impl JobActor {
             running,
         } = run;
         // 1. Acquire semaphore (Concurrency control)
-        let _permit = if force {
-            tracing::info!("Job {} bypassing semaphore (ForceStart)", name);
+        let _permit = if force || provider.daemon() {
+            tracing::info!("Job {} runs without a concurrency slot", name);
             None
         } else {
             tracing::debug!("Job {} waiting for semaphore...", name);
@@ -379,6 +386,26 @@ impl JobActor {
             Self::run_post(PostPhase::PostExec, &hooks, pre_exec_count, &mut hook_ctx).await;
 
             match run_result {
+                Ok(_) if provider.daemon() => {
+                    tracing::warn!("Resident job {} exited cleanly, restarting", name);
+                    Self::run_post(PostPhase::PostFail, &hooks, pre_exec_count, &mut hook_ctx)
+                        .await;
+                    let current_state = state.load(Ordering::Acquire);
+                    if cancel.is_cancelled()
+                        || matches!(current_state, STATE_PAUSED | STATE_DISABLED)
+                    {
+                        return Err(ProviderError::Terminated);
+                    }
+                    if i == retries - 1 {
+                        let is_ready = current_state == STATE_READY;
+                        report(
+                            SyncStatus::Failed,
+                            "resident process exited unexpectedly".into(),
+                            is_ready,
+                        )
+                        .await;
+                    }
+                }
                 Ok(_) => {
                     tracing::info!("Job {} sync succeeded", name);
                     Self::run_post(
@@ -564,6 +591,7 @@ mod tests {
             disabled: Arc::new(tokio::sync::Notify::new()),
             interval: Duration::from_secs(3600),
             cron: cron.map(str::parse).transpose()?,
+            is_daemon: false,
         })
     }
 
@@ -581,6 +609,17 @@ mod tests {
         let local = at.with_timezone(&Local);
         assert_eq!((local.minute() % 30, local.second()), (0, 0));
         assert_eq!(job(Some("0 0 31 2 *"))?.next_run(now), None);
+        Ok(())
+    }
+
+    #[test]
+    fn next_run_ignores_cron_for_daemon_jobs() -> Result<(), Box<dyn std::error::Error>> {
+        let now = Utc::now();
+        for expr in ["0 0 1 1 *", "0 0 31 2 *"] {
+            let mut daemon = job(Some(expr))?;
+            daemon.is_daemon = true;
+            assert_eq!(daemon.next_run(now), Some(now + Duration::from_secs(3600)));
+        }
         Ok(())
     }
 }
