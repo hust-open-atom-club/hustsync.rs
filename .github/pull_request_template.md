@@ -25,6 +25,9 @@ Distinguish static checks, unit/integration tests, real CLI execution, cross-pla
 <!-- Record author self-review under ../CONTRIBUTING.md and applicable independent reviews under ../.agents/REVIEW.md, including finding dispositions and out-of-scope items.
 State local commit, push, and PR status separately; local checks are not remote CI evidence. -->
 
+- Review mode & reviewed SHA: <!-- e.g., independent Correctness + Simplification (`<head_sha>`) / author self-review only (no independent review) (`<head_sha>`) -->
+- Boundary and failure paths checked: <!-- list concrete error, cleanup, reload/restart, bounds, or platform edge cases verified and their commands/results -->
+- Finding dispositions & unverified scope: <!-- closed findings, deferred follow-ups, and environments/paths not executed -->
 - [ ] Reviewed the complete diff and validation scope under the [contribution guide](../CONTRIBUTING.md).
 - [ ] Affected contracts, specifications, examples, and tests are consistent.
 - [ ] Observable behavior changes are declared above and covered by tests, or marked "None."
