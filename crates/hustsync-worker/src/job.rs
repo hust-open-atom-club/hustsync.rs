@@ -234,6 +234,7 @@ impl JobActor {
         status: SyncStatus,
         msg: String,
         schedule: bool,
+        retrying: bool,
         provider: &Arc<dyn MirrorProvider>,
     ) {
         let _ = manager_tx
@@ -245,6 +246,7 @@ impl JobActor {
                 upstream: provider.upstream().to_string(),
                 size: provider.data_size().await,
                 is_master: provider.is_master(),
+                retrying,
             })
             .await;
     }
@@ -305,7 +307,7 @@ impl JobActor {
         let _running = RunningGuard::new(running);
 
         let report = |status: SyncStatus, msg: String, schedule: bool| {
-            Self::report_status(&manager_tx, &name, status, msg, schedule, &provider)
+            Self::report_status(&manager_tx, &name, status, msg, schedule, false, &provider)
         };
         report(SyncStatus::PreSyncing, String::new(), false).await;
 
@@ -421,8 +423,16 @@ impl JobActor {
 
                     let is_last_retry = i == retries - 1;
                     let is_ready = current_state == STATE_READY;
-
-                    report(SyncStatus::Failed, e.to_string(), is_last_retry && is_ready).await;
+                    Self::report_status(
+                        &manager_tx,
+                        &name,
+                        SyncStatus::Failed,
+                        e.to_string(),
+                        is_last_retry && is_ready,
+                        !is_last_retry,
+                        &provider,
+                    )
+                    .await;
 
                     if let ProviderError::Terminated = e {
                         return Err(e);

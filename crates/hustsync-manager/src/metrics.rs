@@ -1,8 +1,7 @@
-//! Prometheus metrics: sync counters kept in memory, gauges rebuilt from the database per scrape.
+//! Metrics in groups: sync counters live in memory, the rest is read from the database when asked for.
 
 use std::{
     collections::{HashMap, HashSet},
-    error::Error,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -11,25 +10,21 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::State,
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-};
 use hustsync_internal::{
+    metrics::{
+        self, Board, Families, Res,
+        prometheus::{
+            GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+            Registry, core::Collector, proto::MetricFamily,
+        },
+    },
     msg::{MirrorStatus, WorkerStatus},
     status::SyncStatus,
-};
-use prometheus::{
-    GaugeVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TEXT_FORMAT, TextEncoder,
-    core::Collector,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::Manager;
-
-type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const MIRROR: [&str; 2] = ["mirror", "worker"];
 
@@ -42,41 +37,98 @@ const PROBE_CONCURRENCY: usize = 8;
 const MAX_PROBE_ADDRS: usize = 4;
 /// Overall budget per worker probe; a scrape stays well inside the router's 10 s request timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Bucket bounds of `hustsync_sync_duration_seconds`, one second to one day.
+const TOOK: [f64; 16] = [
+    1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0,
+    28800.0, 43200.0, 86400.0,
+];
 
-/// Counters and last completed durations that live as long as the manager.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Group {
+    Mirrors,
+    Workers,
+    Syncs,
+    Process,
+}
+
+impl metrics::Group for Group {
+    const ALL: &'static [Self] = &[Self::Mirrors, Self::Workers, Self::Syncs, Self::Process];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mirrors => "mirrors",
+            Self::Workers => "workers",
+            Self::Syncs => "syncs",
+            Self::Process => "process",
+        }
+    }
+}
+
+/// Counters and last completed durations that live as long as the manager, plus group caches.
 pub struct Metrics {
-    reg: Registry,
+    board: Board<Group>,
     syncs: IntCounterVec,
     last_durations: Mutex<HashMap<(String, String), f64>>,
     known: Mutex<HashSet<(String, String)>>,
     series_cap_warned: AtomicBool,
+    attempt_starts: Mutex<HashMap<(String, String), chrono::DateTime<chrono::Utc>>>,
+    took: HistogramVec,
+    #[cfg(feature = "push")]
+    instance: Option<String>,
+    #[cfg(feature = "push")]
+    pub(crate) push: Vec<metrics::push::Target<Group>>,
 }
 
 impl Metrics {
-    pub fn new() -> prometheus::Result<Self> {
-        let reg = Registry::new();
-        let syncs = add(
-            &reg,
-            IntCounterVec::new(
+    pub fn new(table: Option<&toml::Table>) -> Result<Self, String> {
+        let cfg = table.map(metrics::MetricsConfig::parse).transpose()?;
+        let cfg = cfg.as_ref();
+        let bad = |e: metrics::prometheus::Error| e.to_string();
+        #[cfg(not(feature = "push"))]
+        if cfg.is_some_and(|c| !c.push.is_empty()) {
+            return Err("[[metrics.push]]: built without a push feature".into());
+        }
+        Ok(Self {
+            board: Board::new(cfg)?,
+            syncs: IntCounterVec::new(
                 Opts::new("hustsync_syncs_total", "Finished sync attempts by result."),
                 &["mirror", "worker", "result"],
-            )?,
-        )?;
-        Ok(Self {
-            reg,
-            syncs,
+            )
+            .map_err(bad)?,
             last_durations: Mutex::new(HashMap::new()),
             known: Mutex::new(HashSet::new()),
             series_cap_warned: AtomicBool::new(false),
+            attempt_starts: Mutex::new(HashMap::new()),
+            took: HistogramVec::new(
+                HistogramOpts::new(
+                    "hustsync_sync_duration_seconds",
+                    "Durations of finished syncs.",
+                )
+                .buckets(TOOK.to_vec()),
+                &["worker", "result"],
+            )
+            .map_err(bad)?,
+            #[cfg(feature = "push")]
+            instance: cfg.and_then(|c| c.instance.clone()),
+            #[cfg(feature = "push")]
+            push: metrics::push::Target::all(cfg.map_or(&[][..], |c| &c.push))?,
         })
     }
 
     /// Counts a finished sync attempt using canonical path identifiers.
     pub fn record(&self, worker: &str, mirror: &str, s: &MirrorStatus) {
+        let key = (mirror.to_owned(), worker.to_owned());
+        if matches!(s.status, SyncStatus::PreSyncing | SyncStatus::Syncing) {
+            if let Ok(mut starts) = self.attempt_starts.lock()
+                && (s.status == SyncStatus::Syncing || !starts.contains_key(&key))
+            {
+                starts.insert(key, chrono::Utc::now());
+            }
+            return;
+        }
         if !matches!(s.status, SyncStatus::Success | SyncStatus::Failed) {
             return;
         }
-        let key = (mirror.to_owned(), worker.to_owned());
         if let Ok(mut known) = self.known.lock()
             && !known.contains(&key)
         {
@@ -90,38 +142,138 @@ impl Metrics {
                 }
                 return;
             }
-            known.insert(key);
+            known.insert(key.clone());
         }
+        let result = s.status.as_str();
         self.syncs
-            .with_label_values(&[mirror, worker, s.status.as_str()])
+            .with_label_values(&[mirror, worker, result])
             .inc();
+        let attempt_start = self
+            .attempt_starts
+            .lock()
+            .ok()
+            .and_then(|mut starts| starts.remove(&key))
+            .unwrap_or(s.last_started);
+        if attempt_start.timestamp() > 0
+            && let Ok(d) = (s.last_ended - attempt_start).to_std()
+        {
+            self.took
+                .with_label_values(&[worker, result])
+                .observe(d.as_secs_f64());
+        }
         if s.last_started.timestamp() > 0
             && let Ok(d) = (s.last_ended - s.last_started).to_std()
             && let Ok(mut guard) = self.last_durations.lock()
         {
-            guard.insert((mirror.to_owned(), worker.to_owned()), d.as_secs_f64());
+            guard.insert(key, d.as_secs_f64());
         }
     }
 }
 
-/// `GET /metrics` in the Prometheus text format.
-pub async fn serve(State(mgr): State<Arc<Manager>>) -> Response {
-    match encode(&mgr).await {
-        Ok(body) => ([(header::CONTENT_TYPE, TEXT_FORMAT)], body).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+/// The group, from the cache when it is fresh.
+pub async fn gather(mgr: &Manager, g: Group) -> Res<Families> {
+    let m = &mgr.metrics;
+    m.board
+        .get(g, || async move {
+            match g {
+                Group::Mirrors => mirrors(mgr),
+                Group::Workers => workers(mgr).await,
+                Group::Syncs => Ok([m.syncs.collect(), m.took.collect()].concat()),
+                Group::Process => metrics::process(),
+            }
+        })
+        .await
+}
+
+#[cfg(feature = "push")]
+fn default_manager_instance(addr: &str, port: u16) -> String {
+    let wildcard = matches!(
+        addr,
+        "" | "0.0.0.0" | "::" | "127.0.0.1" | "::1" | "localhost"
+    );
+    if wildcard
+        && let Some(host) = std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+    {
+        return format!("{host}:{port}");
+    }
+    format!("{addr}:{port}")
+}
+
+/// Pushes to each `[[metrics.push]]` target until the manager stops.
+#[cfg(feature = "push")]
+pub fn push(mgr: &std::sync::Arc<Manager>) -> Vec<tokio::task::JoinHandle<()>> {
+    let client = mgr.http_client.clone().unwrap_or_default();
+    let instance = mgr.metrics.instance.clone().unwrap_or_else(|| {
+        default_manager_instance(&mgr.config.server.addr, mgr.config.server.port)
+    });
+    let origin = metrics::push::Origin {
+        service: "hustsync-manager",
+        instance,
+        start: std::time::SystemTime::now(),
+    };
+    let weak = std::sync::Arc::downgrade(mgr);
+    metrics::push::spawn(mgr.metrics.push.clone(), &client, &origin, move |g| {
+        let weak = std::sync::Weak::clone(&weak);
+        async move {
+            let mgr = weak.upgrade().ok_or("manager stopped")?;
+            gather(&mgr, g).await
+        }
+    })
+}
+
+#[cfg(feature = "p8s")]
+pub mod serve {
+    //! `GET /metrics`, `/metrics/all` and `/metrics/<group>` in the p8s text format.
+
+    use std::sync::Arc;
+
+    use axum::{
+        extract::{Path, State},
+        http::{StatusCode, header},
+        response::{IntoResponse, Response},
+    };
+    use hustsync_internal::metrics::{self, Families, Group as _, Res};
+
+    use super::{Group, gather};
+    use crate::Manager;
+
+    pub async fn all(State(mgr): State<Arc<Manager>>) -> Response {
+        reply(gather_all(&mgr).await)
+    }
+
+    pub async fn one(State(mgr): State<Arc<Manager>>, Path(name): Path<String>) -> Response {
+        if name == "all" {
+            return reply(gather_all(&mgr).await);
+        }
+        let Some(g) = Group::parse(&name) else {
+            return (StatusCode::NOT_FOUND, metrics::unknown::<Group>(&name)).into_response();
+        };
+        reply(gather(&mgr, g).await.map(|f| vec![f]))
+    }
+
+    async fn gather_all(mgr: &Manager) -> Res<Vec<Families>> {
+        let mut out = Vec::new();
+        for &g in Group::ALL {
+            out.push(gather(mgr, g).await?);
+        }
+        Ok(out)
+    }
+
+    fn reply(groups: Res<Vec<Families>>) -> Response {
+        match groups.and_then(|g| metrics::text(&g)) {
+            Ok(body) => ([(header::CONTENT_TYPE, metrics::TEXT)], body).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     }
 }
 
-async fn encode(mgr: &Manager) -> Res<String> {
-    let mut all = mgr.metrics.reg.gather();
-    all.extend(snapshot(mgr).await?.gather());
-    Ok(TextEncoder::new().encode_to_string(&all)?)
-}
-
-/// Gauges describing mirrors and workers right now.
-async fn snapshot(mgr: &Manager) -> Res<Registry> {
+fn mirrors(mgr: &Manager) -> Res<Vec<MetricFamily>> {
     let db = mgr.adapter.as_ref().ok_or("database not initialised")?;
-    let workers = db.list_workers()?;
     let mirrors = db.list_all_mirror_status()?;
     let reg = Registry::new();
 
@@ -147,32 +299,33 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         IntGaugeVec::new(
             Opts::new(
                 "hustsync_mirror_state",
-                "Current status per mirror as the `SyncStatus` index: none=0 failed=1 success=2 \
-                 syncing=3 pre-syncing=4 paused=5 disabled=6.",
+                "Status: 0 none, 1 failed, 2 success, 3 syncing, 4 pre-syncing, 5 paused, 6 disabled.",
             ),
             &MIRROR,
         )?,
     )?;
-
-    let took = add(
-        &reg,
-        GaugeVec::new(
-            Opts::new(
-                "hustsync_mirror_sync_duration_seconds",
-                "Duration of the last finished sync.",
-            ),
-            &MIRROR,
-        )?,
-    )?;
-    let fresh = add(
+    let info = add(
         &reg,
         IntGaugeVec::new(
-            Opts::new(
-                "hustsync_mirror_last_success_timestamp_seconds",
-                "Unix time of the last successful sync.",
-            ),
-            &MIRROR,
+            Opts::new("hustsync_mirror_info", "Upstream and role of each mirror."),
+            &["mirror", "worker", "upstream", "role"],
         )?,
+    )?;
+    let size = gauge(&reg, "hustsync_mirror_size_bytes", "Size of the mirror.")?;
+    let took = gauge(
+        &reg,
+        "hustsync_mirror_sync_duration_seconds",
+        "Duration of the last finished sync.",
+    )?;
+    let fresh = gauge(
+        &reg,
+        "hustsync_mirror_last_success_timestamp_seconds",
+        "Unix time of the last successful sync.",
+    )?;
+    let next = gauge(
+        &reg,
+        "hustsync_mirror_next_sync_timestamp_seconds",
+        "Unix time of the next scheduled sync.",
     )?;
     let cached_durations = mgr
         .metrics
@@ -180,18 +333,29 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let failures = gauge(
+        &reg,
+        "hustsync_mirror_failures",
+        "Failed runs in a row since the manager started.",
+    )?;
+
     for m in &mirrors {
         let labels = [m.name.as_str(), &m.worker];
+        failures.with_label_values(&labels).set(0.0);
         by_status.with_label_values(&[m.status.as_str()]).inc();
         mirror_status
             .with_label_values(&[m.name.as_str(), &m.worker, m.status.as_str()])
             .set(1);
-        mirror_state.with_label_values(&labels).set(i64::try_from(
-            SyncStatus::ALL
-                .iter()
-                .position(|s| *s == m.status)
-                .unwrap_or_default(),
-        )?);
+        let code = SyncStatus::ALL.iter().position(|s| *s == m.status);
+        mirror_state
+            .with_label_values(&labels)
+            .set(i64::try_from(code.unwrap_or_default())?);
+        let role = if m.is_master { "master" } else { "slave" };
+        info.with_label_values(&[m.name.as_str(), &m.worker, &m.upstream, role])
+            .set(1);
+        if let Ok(b) = parse_size::parse_size(m.size.replace(',', "")) {
+            size.with_label_values(&labels).set(b as f64);
+        }
         let dur = cached_durations
             .get(&(m.name.clone(), m.worker.clone()))
             .copied()
@@ -207,11 +371,41 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         if m.last_update.timestamp() > 0 {
             fresh
                 .with_label_values(&labels)
-                .set(m.last_update.timestamp());
+                .set(m.last_update.timestamp() as f64);
+        }
+        if m.next_scheduled.timestamp() > 0
+            && !matches!(
+                m.status,
+                SyncStatus::Syncing
+                    | SyncStatus::PreSyncing
+                    | SyncStatus::Paused
+                    | SyncStatus::Disabled
+            )
+        {
+            next.with_label_values(&labels)
+                .set(m.next_scheduled.timestamp() as f64);
         }
     }
+    let live: std::collections::HashSet<(&str, &str)> = mirrors
+        .iter()
+        .map(|m| (m.name.as_str(), m.worker.as_str()))
+        .collect();
+    for ((mirror, worker), n) in mgr.streaks.all() {
+        if live.contains(&(mirror.as_str(), worker.as_str())) {
+            failures
+                .with_label_values(&[mirror.as_str(), &worker])
+                .set(n.into());
+        }
+    }
+    Ok(reg.gather())
+}
 
+async fn workers(mgr: &Manager) -> Res<Vec<MetricFamily>> {
+    let db = mgr.adapter.as_ref().ok_or("database not initialised")?;
+    let workers = db.list_workers()?;
     let up = probe(mgr, &workers).await;
+    let reg = Registry::new();
+
     let worker_up = add(
         &reg,
         IntGaugeVec::new(
@@ -224,6 +418,22 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
             .with_label_values(&[id.as_str()])
             .set(i64::from(*ok));
     }
+    let seen = add(
+        &reg,
+        GaugeVec::new(
+            Opts::new(
+                "hustsync_worker_last_online_timestamp_seconds",
+                "Unix time the worker last reached the manager.",
+            ),
+            &["worker"],
+        )?,
+    )?;
+    for w in &workers {
+        if w.last_online.timestamp() > 0 {
+            seen.with_label_values(&[w.id.as_str()])
+                .set(w.last_online.timestamp() as f64);
+        }
+    }
     add(
         &reg,
         IntGauge::new("hustsync_workers", "Registered workers.")?,
@@ -234,8 +444,7 @@ async fn snapshot(mgr: &Manager) -> Res<Registry> {
         IntGauge::new("hustsync_workers_online", "Workers answering HTTP.")?,
     )?
     .set(i64::try_from(up.iter().filter(|(_, ok)| *ok).count())?);
-
-    Ok(reg)
+    Ok(reg.gather())
 }
 
 fn parse_safe_worker_url(raw: &str) -> Option<(reqwest::Url, String, u16)> {
@@ -387,7 +596,11 @@ async fn answers(
     false
 }
 
-fn add<C: Collector + Clone + 'static>(reg: &Registry, c: C) -> prometheus::Result<C> {
+fn gauge(reg: &Registry, name: &str, help: &str) -> Res<GaugeVec> {
+    Ok(add(reg, GaugeVec::new(Opts::new(name, help), &MIRROR)?)?)
+}
+
+fn add<C: Collector + Clone + 'static>(reg: &Registry, c: C) -> metrics::prometheus::Result<C> {
     reg.register(Box::new(c.clone()))?;
     Ok(c)
 }
@@ -420,5 +633,26 @@ mod tests {
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn worker_probe_falls_back_across_resolved_addresses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_addr = dead.local_addr()?;
+        drop(dead);
+
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let live_addr = live.local_addr()?;
+        let srv = tokio::spawn(async move {
+            let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+            let _ = axum::serve(live, app).await;
+        });
+
+        let url = reqwest::Url::parse(&format!("http://worker.invalid:{}/", live_addr.port()))?;
+        let ok = super::answers(url, "worker.invalid", vec![dead_addr, live_addr], None).await;
+        srv.abort();
+        assert!(ok);
+        Ok(())
     }
 }
