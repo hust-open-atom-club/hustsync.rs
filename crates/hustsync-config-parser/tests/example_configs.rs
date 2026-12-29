@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "linux"))]
+use hustsync_config_parser::ConfigError;
 use hustsync_config_parser::{ConfigLoadOptions, load_worker_config, validate_worker_config};
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -32,6 +34,23 @@ fn worker_examples_load_and_validate() -> Result<(), Box<dyn std::error::Error>>
     for f in &files {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", f.display());
         let cfg = load_worker_config(f, &ConfigLoadOptions::default()).map_err(|e| at(&e))?;
+        #[cfg(not(target_os = "linux"))]
+        if cfg.zfs.as_ref().is_some_and(|z| z.enable == Some(true))
+            || cfg
+                .btrfs_snapshot
+                .as_ref()
+                .is_some_and(|b| b.enable == Some(true))
+        {
+            if !matches!(
+                validate_worker_config(&cfg),
+                Err(ConfigError::UnsupportedField { .. })
+            ) {
+                return Err(
+                    format!("{}: expected UnsupportedField on non-Linux", f.display()).into(),
+                );
+            }
+            continue;
+        }
         validate_worker_config(&cfg).map_err(|e| at(&e))?;
     }
     Ok(())
