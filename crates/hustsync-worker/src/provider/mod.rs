@@ -91,6 +91,34 @@ pub struct CommonProviderConfig {
     pub runner: Runner,
 }
 
+/// A spawned child paired with a Windows `KILL_ON_JOB_CLOSE` job for `Runner::Direct`.
+pub(crate) struct SpawnedChild {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    job: Option<crate::cgroup::KillOnDropJob>,
+}
+
+impl SpawnedChild {
+    #[cfg(all(test, unix))]
+    fn plain(child: tokio::process::Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for SpawnedChild {
+    type Target = tokio::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for SpawnedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
 impl CommonProviderConfig {
     /// Describes one run writing to `log_file` with `env`.
     pub(crate) fn job<'a>(
@@ -105,6 +133,54 @@ impl CommonProviderConfig {
             log_file,
             env,
         }
+    }
+
+    /// Spawns `cmd` and hands the child to the runner, killing it if that fails.
+    pub(crate) async fn spawn(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<SpawnedChild> {
+        #[cfg(windows)]
+        let direct_job = matches!(self.runner, Runner::Direct);
+        #[cfg(windows)]
+        let suspended = direct_job || matches!(self.runner, Runner::Cgroup(_, _));
+        #[cfg(windows)]
+        if suspended {
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        }
+
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = if direct_job {
+            let job = crate::cgroup::KillOnDropJob::new()?;
+            if let Err(e) = job.assign(&child) {
+                let _ = child.kill().await;
+                return Err(e);
+            }
+            Some(job)
+        } else {
+            None
+        };
+        if let Err(e) = self.runner.adopt(&self.name, &child) {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        #[cfg(windows)]
+        if suspended
+            && let Some(pid) = child.id()
+            && let Err(e) = crate::cgroup::resume_process(pid)
+        {
+            if let Some(j) = &job {
+                let _ = j.terminate();
+            }
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        Ok(SpawnedChild {
+            child,
+            #[cfg(windows)]
+            job,
+        })
     }
 
     /// Stops the running job.
@@ -354,6 +430,92 @@ pub(crate) fn rsync_env(
         .collect()
 }
 
+/// A local path as rsync takes it; on Windows `C:\x` would read as host `C`.
+pub(crate) fn rsync_path(command: &str, p: &str) -> String {
+    if cfg!(windows) {
+        cygpath_with_prefix(&cygdrive_prefix(command), p)
+    } else {
+        p.to_owned()
+    }
+}
+
+/// Rewrite `C:\x` to `<prefix>/c/x` and `\\host\share` to `//host/share`.
+fn cygpath_with_prefix(prefix: &str, p: &str) -> String {
+    match p.as_bytes() {
+        [d, b':', rest @ ..]
+            if d.is_ascii_alphabetic() && matches!(rest, [] | [b'/' | b'\\', ..]) =>
+        {
+            format!(
+                "{}/{}{}",
+                prefix.trim_end_matches('/'),
+                char::from(d.to_ascii_lowercase()),
+                p[2..].replace('\\', "/")
+            )
+        }
+        [b'\\', b'\\', ..] => p.replace('\\', "/"),
+        _ => p.to_owned(),
+    }
+}
+
+fn parse_fstab_cygdrive(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if let (Some(_), Some(mount), Some("cygdrive")) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            return Some(mount.trim_end_matches('/').to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_command_dir(command: &str) -> Option<std::path::PathBuf> {
+    if command.contains('/') || command.contains('\\') {
+        return Path::new(command)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    let paths = std::env::var_os("PATH")?;
+    let has_exe = command
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(command).is_file() || (!has_exe && dir.join(format!("{command}.exe")).is_file())
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Resolve the cygdrive mount prefix from `etc/fstab` or the runtime DLL, avoiding `/proc/cygdrive` (which is a symlink).
+fn cygdrive_prefix(command: &str) -> String {
+    if let Some(bin_dir) = resolve_command_dir(command) {
+        for root in [bin_dir.parent(), bin_dir.parent().and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(content) = std::fs::read_to_string(root.join("etc").join("fstab"))
+                && let Some(prefix) = parse_fstab_cygdrive(&content)
+            {
+                return prefix;
+            }
+        }
+        if bin_dir.join("msys-2.0.dll").is_file() {
+            return String::new();
+        }
+        if bin_dir.join("cygwin1.dll").is_file() {
+            return "/cygdrive".to_owned();
+        }
+    }
+    "/cygdrive".to_owned()
+}
+
 /// Resolve the effective log file path for a sync run.
 ///
 /// A pre-exec hook (e.g. loglimit) may have rotated the log to a
@@ -472,12 +634,12 @@ pub(crate) async fn spawn_checked(
     cmd: &mut PreparedCommand,
     cancel: &CancellationToken,
     common: &CommonProviderConfig,
-) -> Result<tokio::process::Child, ProviderError> {
+) -> Result<SpawnedChild, ProviderError> {
     if cancel.is_cancelled() {
         let _ = common.runner.finish_after_cancel(&common.name).await;
         return Err(ProviderError::Terminated);
     }
-    match cmd.spawn() {
+    match common.spawn(cmd).await {
         Ok(child) => Ok(child),
         Err(err) => {
             let _ = common.runner.finish(&common.name).await;
@@ -490,18 +652,22 @@ async fn finish_after_cancel_logged_with(
     common: &CommonProviderConfig,
     docker_bin: &Path,
     timeouts: runner::DockerTimeouts,
-) {
-    if let Err(finish_err) = common
+) -> bool {
+    match common
         .runner
         .finish_with(&common.name, docker_bin, timeouts, true)
         .await
     {
-        tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
+        Ok(oom) => oom,
+        Err(finish_err) => {
+            tracing::error!("{}: runner cleanup failed: {finish_err}", common.name);
+            false
+        }
     }
 }
 
 async fn stop_and_reap_child_with(
-    child: &mut tokio::process::Child,
+    child: &mut SpawnedChild,
     err: ProviderError,
     pgid: &AtomicU32,
     common: &CommonProviderConfig,
@@ -524,21 +690,34 @@ async fn stop_and_reap_child_with(
     }
     #[cfg(not(unix))]
     {
-        common
-            .runner
-            .stop_with(&common.name, pgid, docker_bin, timeouts)
-            .await;
-        let _ = child.start_kill();
+        #[cfg(windows)]
+        let killed_direct = child
+            .job
+            .as_ref()
+            .is_some_and(crate::cgroup::KillOnDropJob::terminate);
+        #[cfg(not(windows))]
+        let killed_direct = false;
+        if !killed_direct {
+            common
+                .runner
+                .stop_with(&common.name, pgid, docker_bin, timeouts)
+                .await;
+            let _ = child.start_kill();
+        }
         let _ = child.wait().await;
     }
     pgid.store(0, Ordering::Release);
-    finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
-    err
+    let oom = finish_after_cancel_logged_with(common, docker_bin, timeouts).await;
+    if oom && matches!(err, ProviderError::Timeout(_)) {
+        ProviderError::OutOfMemory
+    } else {
+        err
+    }
 }
 
 /// Waits for `child`, stopping it on cancel or timeout; `Duration::ZERO` disables the timeout.
 pub(crate) async fn run_child_with_cancellation(
-    child: &mut tokio::process::Child,
+    child: &mut SpawnedChild,
     timeout: Duration,
     cancel: &CancellationToken,
     pgid: &AtomicU32,
@@ -585,7 +764,7 @@ async fn handle_child_exit_with(
 }
 
 pub(crate) async fn run_child_with_cancellation_with(
-    child: &mut tokio::process::Child,
+    child: &mut SpawnedChild,
     timeout: Duration,
     cancel: &CancellationToken,
     pgid: &AtomicU32,
@@ -1012,10 +1191,12 @@ mod tests {
             poll: Duration::from_millis(10),
         };
 
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = SpawnedChild::plain(
+            tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()?,
+        );
         cancel.cancel();
         let res = run_child_with_cancellation_with(
             &mut child,
@@ -1051,10 +1232,12 @@ mod tests {
             poll: Duration::from_millis(10),
         };
 
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = SpawnedChild::plain(
+            tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()?,
+        );
         let res = run_child_with_cancellation_with(
             &mut child,
             Duration::from_millis(40),
@@ -1099,5 +1282,45 @@ mod tests {
         assert_eq!(calls.last().map(String::as_str), Some("rm"));
         assert!(!calls.iter().any(|c| c == "stop"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cygpath_tests {
+    use super::{cygpath_with_prefix, parse_fstab_cygdrive};
+
+    #[test]
+    fn cygpath_rewrites_windows_paths() {
+        for (from, to) in [
+            (r"C:\mirrors\debian", "/c/mirrors/debian"),
+            ("e:/srv/", "/e/srv/"),
+            ("D:", "/d"),
+            (r"\\nas\pub\x", "//nas/pub/x"),
+            ("rsync://host/m/", "rsync://host/m/"),
+            ("a::m/", "a::m/"),
+            ("/srv/x", "/srv/x"),
+        ] {
+            assert_eq!(cygpath_with_prefix("", from), to, "{from}");
+        }
+        assert_eq!(
+            cygpath_with_prefix("/cygdrive", r"C:\mirrors\debian"),
+            "/cygdrive/c/mirrors/debian"
+        );
+    }
+
+    #[test]
+    fn parse_fstab_cygdrive_extracts_mount_prefix() {
+        assert_eq!(
+            parse_fstab_cygdrive("# comment\nnone / cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("none /cygdrive cygdrive binary,posix=0,noacl,user 0 0\n"),
+            Some("/cygdrive".to_owned())
+        );
+        assert_eq!(
+            parse_fstab_cygdrive("# only comments\n\nC:/ /mnt ntfs binary 0 0\n"),
+            None
+        );
     }
 }
