@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod job;
 pub mod metrics;
 pub mod provider;
+pub mod reach;
 pub mod schedule;
 pub mod server;
 
@@ -36,6 +37,7 @@ pub struct JobMessage {
     pub upstream: String,
     pub size: Option<String>,
     pub is_master: bool,
+    pub retrying: bool,
 }
 
 use tokio::task::JoinSet;
@@ -64,39 +66,40 @@ fn resolve_api_bases(cfg: &hustsync_config_parser::WorkerManagerConfig) -> Vec<S
 }
 
 /// Attempt to POST `msg` to `url` up to 10 times (1 s between attempts).
-/// Returns `true` on the first successful response, or `false` on failure/cancellation.
+/// Fails with the last attempt's error or `"cancelled"` on shutdown.
 async fn try_register(
     client: &Client,
     url: &str,
     msg: &WorkerStatus,
     exit_token: &CancellationToken,
-) -> bool {
-    let mut retries = 10u32;
-    while retries > 0 {
+) -> Result<(), String> {
+    let mut last = String::new();
+    for left in (0..10).rev() {
         if exit_token.is_cancelled() {
-            return false;
+            return Err("cancelled".into());
         }
         let send_res = tokio::select! {
             biased;
-            () = exit_token.cancelled() => return false,
+            () = exit_token.cancelled() => return Err("cancelled".into()),
             res = client.post(url).json(msg).send() => res,
         };
-        if let Ok(resp) = send_res
-            && resp.status().is_success()
-        {
-            tracing::info!("Successfully registered to manager: {}", url);
-            return true;
+        match send_res {
+            Ok(resp) if resp.status().is_success() => {
+                tracing::info!("Successfully registered to manager: {}", url);
+                return Ok(());
+            }
+            Ok(resp) => last = format!("HTTP {}", resp.status()),
+            Err(e) => last = e.to_string(),
         }
-        retries -= 1;
-        if retries > 0 {
+        if left > 0 {
             tokio::select! {
                 biased;
-                () = exit_token.cancelled() => return false,
+                () = exit_token.cancelled() => return Err("cancelled".into()),
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     }
-    false
+    Err(last)
 }
 
 fn format_manager_url(base: &str, path: &str) -> String {
@@ -105,6 +108,26 @@ fn format_manager_url(base: &str, path: &str) -> String {
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
+}
+
+async fn push_initial_schedules(
+    client: &reqwest::Client,
+    api_bases: &[String],
+    worker_name: &str,
+    sched_msg: &hustsync_internal::msg::MirrorSchedules,
+) {
+    for root in api_bases {
+        let url = format_manager_url(root, &format!("workers/{worker_name}/schedules"));
+        match client.post(&url).json(sched_msg).send().await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                tracing::warn!("Initial schedule push to {url} returned {}", resp.status());
+            }
+            Err(e) => {
+                tracing::warn!("Initial schedule push to {url} failed: {e}");
+            }
+        }
+    }
 }
 
 /// Records the names of mirrors that differ between the current mirror
@@ -207,6 +230,8 @@ pub struct Worker {
     cgroups: Option<Arc<cgroup::Cgroups>>,
     pub running: Arc<std::sync::atomic::AtomicUsize>,
     concurrent: usize,
+    metrics: Arc<metrics::Metrics>,
+    pub reach: Arc<reach::Reach>,
     pub schedule_queue: Arc<Mutex<ScheduleQueue>>,
     pub exit_token: CancellationToken,
     /// Tells the status relay to send what is queued and stop.
@@ -289,6 +314,12 @@ impl Worker {
             .map(Arc::new);
 
         let concurrent = cfg.global.as_ref().and_then(|g| g.concurrent).unwrap_or(10) as usize;
+        let reach = Arc::new(reach::Reach::default());
+        let metrics = metrics::Metrics::new(cfg.metrics.as_ref(), Arc::clone(&reach))
+            .unwrap_or_else(|e| {
+                tracing::error!("Invalid [metrics] config: {}; falling back to defaults", e);
+                metrics::Metrics::default()
+            });
 
         let (manager_tx, manager_rx) = mpsc::channel(32);
 
@@ -340,6 +371,8 @@ impl Worker {
             cgroups,
             running,
             concurrent,
+            metrics: Arc::new(metrics),
+            reach,
             schedule_queue: Arc::new(Mutex::new(ScheduleQueue::new())),
             exit_token,
             drain: CancellationToken::new(),
@@ -378,8 +411,12 @@ impl Worker {
         )
         .await
         {
-            Ok(statuses) => statuses,
+            Ok(statuses) => {
+                self.reach.ok(root);
+                statuses
+            }
             Err(e) => {
+                self.reach.fail(root, &e);
                 tracing::error!("Failed to fetch job status from manager: {}", e);
                 vec![]
             }
@@ -493,8 +530,16 @@ impl Worker {
                 return;
             }
             let url = format_manager_url(&root, "workers");
-            if !try_register(client, &url, &msg, &self.exit_token).await {
-                tracing::warn!("Failed to register to manager after retries: {}", url);
+            match try_register(client, &url, &msg, &self.exit_token).await {
+                Ok(()) => {
+                    self.reach.ok(&root);
+                }
+                Err(e) => {
+                    if !self.exit_token.is_cancelled() {
+                        self.reach.fail(&root, &e);
+                    }
+                    tracing::warn!("Failed to register to manager after retries: {}", url);
+                }
             }
         }
     }
@@ -564,17 +609,7 @@ impl Worker {
             let sched_msg = hustsync_internal::msg::MirrorSchedules { schedules: s };
             let api_bases = resolve_api_bases(manager_cfg);
             let worker_name = self.name();
-
-            for root in api_bases {
-                let url = format_manager_url(&root, &format!("workers/{}/schedules", worker_name));
-                tokio::spawn({
-                    let client = client.clone();
-                    let msg = sched_msg.clone();
-                    async move {
-                        let _ = client.post(&url).json(&msg).send().await;
-                    }
-                });
-            }
+            push_initial_schedules(client, &api_bases, &worker_name, &sched_msg).await;
         }
     }
 
@@ -640,16 +675,32 @@ impl Worker {
 
     /// Bind and spawn the HTTP (or HTTPS) control server, hooked to the exit token.
     /// Returns `false` if the server could not be started (address parse or TLS error).
-    async fn start_http_server(&self, reload_tx: Option<mpsc::Sender<()>>) -> bool {
-        let app_state = Arc::new(server::AppState {
+    fn app_state(&self, reload_tx: Option<mpsc::Sender<()>>) -> Arc<server::AppState> {
+        Arc::new(server::AppState {
             jobs: Arc::clone(&self.jobs),
             schedule_queue: Arc::clone(&self.schedule_queue),
             semaphore: Arc::clone(&self.semaphore),
             running: Arc::clone(&self.running),
             concurrent: self.concurrent,
             reload_tx,
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+
+    /// Pushes metrics until the worker exits.
+    #[cfg(feature = "push")]
+    fn start_push(&self, state: &Arc<server::AppState>) {
+        let client = self.http_client.clone().unwrap_or_default();
+        let pushes = metrics::push(state, self.name(), &client);
+        let exit = self.exit_token.clone();
+        tokio::spawn(async move {
+            exit.cancelled().await;
+            pushes.iter().for_each(tokio::task::JoinHandle::abort);
         });
-        let app = server::make_http_server(app_state);
+    }
+
+    async fn start_http_server(&self, state: Arc<server::AppState>) -> bool {
+        let app = server::make_http_server(state);
         let listen_addr = self
             .cfg
             .server
@@ -707,6 +758,7 @@ impl Worker {
         let schedule_queue = Arc::clone(&self.schedule_queue);
         let jobs_handle = Arc::clone(&self.jobs);
         let drain = self.drain.clone();
+        let reach = Arc::clone(&self.reach);
 
         let relay = tokio::spawn(async move {
             loop {
@@ -758,14 +810,21 @@ impl Worker {
                         root,
                         &format!("workers/{}/jobs/{}", worker_name, msg.name),
                     );
-                    match client.post(&url).json(&smsg).send().await {
+                    let mut req = client.post(&url).json(&smsg);
+                    if msg.retrying {
+                        req = req.header("x-hustsync-retrying", "1");
+                    }
+                    match req.send().await {
                         Ok(resp) if resp.status().is_success() => {
+                            reach.ok(root);
                             status_sent = true;
                         }
                         Ok(resp) => {
+                            reach.fail(root, &format!("HTTP {}", resp.status()));
                             tracing::warn!("Status push to {} returned {}", url, resp.status());
                         }
                         Err(e) => {
+                            reach.fail(root, &e);
                             tracing::warn!("Status push to {} failed: {}", url, e);
                         }
                     }
@@ -1026,9 +1085,10 @@ impl Worker {
 
     pub async fn run_with_reload_trigger(&self, reload_tx: Option<mpsc::Sender<()>>) {
         tracing::info!("Worker started.");
-        self.register_worker().await;
-        if self.exit_token.is_cancelled() {
-            return;
+        tokio::select! {
+            biased;
+            () = self.exit_token.cancelled() => return self.shutdown().await,
+            () = self.register_worker() => {}
         }
 
         let initial_statuses = tokio::select! {
@@ -1038,15 +1098,35 @@ impl Worker {
         };
         self.bootstrap_queue(initial_statuses).await;
 
-        if !self.start_http_server(reload_tx).await {
+        let state = self.app_state(reload_tx);
+        if !self.start_http_server(Arc::clone(&state)).await {
             return;
         }
+        #[cfg(feature = "push")]
+        self.start_push(&state);
 
         self.start_message_relay().await;
         self.start_dispatch_loop();
 
-        self.exit_token.cancelled().await;
+        tokio::select! {
+            () = self.exit_token.cancelled() => {}
+            () = self.heartbeat() => {}
+        }
         self.shutdown().await;
+    }
+
+    /// Re-registers every `[manager] heartbeat` seconds; never returns, and waits forever when it is unset.
+    async fn heartbeat(&self) {
+        let every = self.cfg.manager.as_ref().and_then(|m| m.heartbeat);
+        let Some(secs) = every.filter(|s| *s > 0) else {
+            return std::future::pending().await;
+        };
+        let mut tick = tokio::time::interval(Duration::from_secs(secs));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            self.register_worker().await;
+        }
     }
 
     pub async fn run(&self) {
@@ -1131,6 +1211,7 @@ mod tests {
                 api_base_list: Some(manager_urls),
                 token: Some("token".to_string()),
                 ca_cert: Some("".to_string()),
+                heartbeat: None,
             }),
             server: Some(WorkerServerConfig {
                 hostname: Some("localhost".to_string()),
@@ -1181,6 +1262,7 @@ mod tests {
             api_base_list: api_base_list.map(|v| v.into_iter().map(String::from).collect()),
             token: None,
             ca_cert: None,
+            heartbeat: None,
         }
     }
 
@@ -1340,6 +1422,7 @@ mod tests {
                 upstream: "rsync://mirror.example/archlinux/".to_string(),
                 size: Some("1".to_string()),
                 is_master: true,
+                retrying: false,
             })
             .await
             .unwrap();
@@ -1510,6 +1593,7 @@ mod tests {
                 upstream: "https://example.invalid/".into(),
                 size: None,
                 is_master: true,
+                retrying: false,
             })
             .await;
 
@@ -1687,6 +1771,125 @@ mod tests {
         worker.reload_mirror_config(vec![a, b_ok]).await;
         assert_eq!(worker.jobs.read().await.len(), 2);
         assert!(worker.jobs.read().await.contains_key("b"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_registers_again_while_the_worker_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (manager, log, handle) = spawn_recording_manager().await;
+        let mut cfg = worker_config_with_managers(vec![manager]);
+        cfg.manager.as_mut().ok_or("no manager table")?.heartbeat = Some(1);
+        let worker = Worker::new(cfg)?;
+        let twice = async {
+            while log.lock().await.iter().filter(|p| *p == "/workers").count() < 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = worker.heartbeat() => return Err("heartbeat returned".into()),
+            done = tokio::time::timeout(Duration::from_secs(10), twice) => done?,
+        }
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schedule_post_failure_does_not_mark_manager_unreachable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{Router, http::StatusCode, routing::post};
+        let app = Router::new()
+            .route(
+                "/workers/:worker/jobs/:mirror",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/workers/:worker/schedules",
+                post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mgr = format!("http://{}", listener.local_addr()?);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let worker = Worker::new(worker_config_with_managers(vec![mgr.clone()]))?;
+        let (job, _rx) = make_mirror_job("archlinux");
+        worker.jobs.write().await.insert("archlinux".into(), job);
+        worker.start_message_relay().await;
+        worker
+            .manager_tx
+            .send(JobMessage {
+                status: SyncStatus::Success,
+                name: "archlinux".into(),
+                msg: String::new(),
+                schedule: false,
+                upstream: String::new(),
+                size: None,
+                is_master: true,
+                retrying: false,
+            })
+            .await?;
+
+        let link = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, l)) = worker.reach.all().into_iter().find(|(m, _)| m == &mgr) {
+                    return l;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        sleep(Duration::from_millis(50)).await;
+        let final_link = worker
+            .reach
+            .all()
+            .into_iter()
+            .find(|(m, _)| m == &mgr)
+            .map(|(_, l)| l)
+            .ok_or("missing reach entry")?;
+        assert!(link.up && final_link.up && final_link.failures == 0);
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_tracks_each_manager_on_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let (up, _log, handle) = spawn_recording_manager().await;
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let down = format!("http://{}", gone.local_addr()?);
+        drop(gone);
+        let worker = Worker::new(worker_config_with_managers(vec![up.clone(), down.clone()]))?;
+        let (job, _rx) = make_mirror_job("archlinux");
+        worker.jobs.write().await.insert("archlinux".into(), job);
+        worker.start_message_relay().await;
+        worker
+            .manager_tx
+            .send(JobMessage {
+                status: SyncStatus::Success,
+                name: "archlinux".into(),
+                msg: String::new(),
+                schedule: false,
+                upstream: String::new(),
+                size: None,
+                is_master: true,
+                retrying: false,
+            })
+            .await?;
+
+        let links = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let links: HashMap<_, _> = worker.reach.all().into_iter().collect();
+                if links.len() == 2 {
+                    return links;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(links[&up].up && links[&up].last_ok.is_some());
+        assert!(!links[&down].up && links[&down].failures > 0);
+        handle.abort();
         Ok(())
     }
 

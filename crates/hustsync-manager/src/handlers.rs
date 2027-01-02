@@ -145,9 +145,16 @@ pub async fn list_jobs_of_worker(
     }
 }
 
-pub async fn delete_worker(Database(adapter): Database, Path(worker_id): Path<String>) -> Response {
+pub async fn delete_worker(
+    State(manager): State<Arc<Manager>>,
+    Database(adapter): Database,
+    Path(worker_id): Path<String>,
+) -> Response {
     match adapter.delete_worker(&worker_id) {
         Ok(_) => {
+            manager.streaks.prune_worker(&worker_id);
+            #[cfg(feature = "metrics")]
+            manager.metrics.prune_worker(&worker_id);
             tracing::info!("Worker <{}> deleted", worker_id);
             ok_message("deleted")
         }
@@ -158,12 +165,25 @@ pub async fn delete_worker(Database(adapter): Database, Path(worker_id): Path<St
     }
 }
 
+fn prune_tracking(manager: &Manager, adapter: &dyn DbAdapterTrait) {
+    if let Ok(rows) = adapter.list_all_mirror_status() {
+        let live = rows
+            .iter()
+            .map(|m| (m.name.as_str(), m.worker.as_str()))
+            .collect();
+        manager.streaks.retain_keys(&live);
+        #[cfg(feature = "metrics")]
+        manager.metrics.retain_keys(&live);
+    }
+}
+
 pub async fn flush_disabled_jobs(
     State(manager): State<Arc<Manager>>,
     Database(adapter): Database,
 ) -> Response {
     match adapter.flush_disabled_jobs() {
         Ok(_) => {
+            prune_tracking(&manager, adapter.as_ref());
             refresh_status_file(&manager, adapter.as_ref());
             ok_message("flushed")
         }
@@ -178,11 +198,14 @@ pub async fn update_job_of_worker(
     State(manager): State<Arc<Manager>>,
     Database(adapter): Database,
     Path((worker_id, mirror_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     Json(mut status): Json<MirrorStatus>,
 ) -> Response {
     if status.name.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "mirror Name should not be empty");
     }
+    status.name.clone_from(&mirror_id);
+    status.worker.clone_from(&worker_id);
 
     let _ = adapter.refresh_worker(&worker_id);
     let cur_status = adapter.get_mirror_status(&worker_id, &mirror_id).ok();
@@ -214,9 +237,24 @@ pub async fn update_job_of_worker(
     {
         status.size = cur.size.clone();
     }
+    if let Some(ref cur) = cur_status
+        && cur.next_scheduled != ZERO_TIME
+        && status.next_scheduled == ZERO_TIME
+    {
+        status.next_scheduled = cur.next_scheduled;
+    }
+
+    let retrying = headers
+        .get("x-hustsync-retrying")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
 
     match adapter.update_mirror_status(&worker_id, &mirror_id, status) {
         Ok(new_status) => {
+            if !retrying {
+                manager.streaks.record(&new_status);
+            }
+            #[cfg(feature = "metrics")]
             manager.metrics.record(&worker_id, &mirror_id, &new_status);
             refresh_status_file(&manager, adapter.as_ref());
             ok_json(new_status)
@@ -352,6 +390,10 @@ pub async fn handle_cmd(
     if client_cmd.cmd == CmdVerb::Disable
         && let Ok(status) = adapter.get_mirror_status(worker_id, &client_cmd.mirror_id)
     {
+        #[cfg(feature = "metrics")]
+        manager
+            .metrics
+            .clear_attempt(&client_cmd.mirror_id, worker_id);
         let mut new_status = status;
         new_status.status = SyncStatus::Disabled;
         match adapter.update_mirror_status(worker_id, &client_cmd.mirror_id, new_status) {
@@ -361,6 +403,10 @@ pub async fn handle_cmd(
     } else if client_cmd.cmd == CmdVerb::Stop
         && let Ok(status) = adapter.get_mirror_status(worker_id, &client_cmd.mirror_id)
     {
+        #[cfg(feature = "metrics")]
+        manager
+            .metrics
+            .clear_attempt(&client_cmd.mirror_id, worker_id);
         let mut new_status = status;
         new_status.status = SyncStatus::Paused;
         match adapter.update_mirror_status(worker_id, &client_cmd.mirror_id, new_status) {
